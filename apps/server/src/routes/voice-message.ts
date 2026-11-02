@@ -138,6 +138,9 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
   app.post('/v1/voice/synthesize', async (request, reply) => {
     const parsed = synthesizeBodySchema.safeParse(request.body);
     if (!parsed.success) {
+      // P6 补：schema 拒绝不静默——只记字段路径（不记请求正文/凭据）
+      const paths = zodDetails(parsed.error).map((d: { path?: unknown }) => Array.isArray(d.path) ? d.path.join('.') : String(d.path ?? '')).filter(Boolean).join(',');
+      logger.warn('synthesize_invalid_body', { fields: paths.slice(0, 80) });
       await reply.code(400).send({ error: 'invalid_body', details: zodDetails(parsed.error) });
       return;
     }
