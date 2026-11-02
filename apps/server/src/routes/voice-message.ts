@@ -123,6 +123,8 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
     } catch (error) {
       if (error instanceof FieldDecryptionError) throw error;
       if (error instanceof ProviderError && error.code === 'asr_failed') {
+        // P6 §10.2：provider 失败不静默——脱敏分类入日志（errorFields 白名单 + 短消息）
+        logger.warn('transcribe_provider_failed', { ...errorFields(error), message: String(error.message).slice(0, 120) });
         await reply.code(502).send({ error: 'asr_failed', message: error.message });
         return;
       }
@@ -189,6 +191,8 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
         return;
       }
       if (error instanceof ProviderError) {
+        // P6 §10.2：provider 失败不静默——脱敏分类入日志（不含凭据/上游正文）
+        logger.warn('synthesize_provider_failed', { ...errorFields(error), message: String(error.message).slice(0, 120), ...(parsed.data.operation_id ? { operation_id: parsed.data.operation_id } : {}) });
         await reply.code(502).send({ error: error.code, message: error.message });
         return;
       }
