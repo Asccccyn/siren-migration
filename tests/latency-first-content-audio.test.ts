@@ -46,7 +46,9 @@ function slowContentTts(contentDelayMs: number): TtsProvider {
 function neverContentTts(): TtsProvider {
   return {
     // eslint-disable-next-line require-yield -- filler 后正文 TTS 失败（无任何正文音频）
+    // B6：延迟 150ms 再失败——filler(0ms) 先播；立即失败会按新规约取消候选 filler
     synthesizeStream: async function* (): AsyncGenerator<{ audio: Buffer; sampleRate: number }> {
+      await new Promise((resolve) => setTimeout(resolve, 150));
       throw new ProviderError('tts_failed', 'controlled', 'content tts down');
     },
     synthesize: () => Promise.reject(new Error('batch not expected'))
@@ -106,6 +108,10 @@ describe('LatencyTracker：first_content_audio_ms 独立口径（C11）', () => 
 
 describe('ReplyPipeline 全链路：filler 帧不占正文首音（C11）', () => {
   async function runTurn(options: { tts: TtsProvider; config?: SirenConfig }) {
+    // B6：filler 默认延迟 2000ms；本套验证 filler 计量口径——未显式指定阈值时一律 0（立即插播）
+    const merged = { ...testConfig(), ...options.config } as SirenConfig;
+    merged.fillerDelayMs = options.config?.fillerDelayMs ?? 0;
+    options.config = merged;
     const fillers = await fillersWithOneClip();
     const db = openDatabase(':memory:');
     const turnsRepo = new CallTurnsRepository(db);
@@ -150,7 +156,7 @@ describe('ReplyPipeline 全链路：filler 帧不占正文首音（C11）', () =
   });
 
   it('只有 filler（正文 TTS 失败）：first_content_audio_ms=null 且 first_audio_ms 有值', async () => {
-    const { metrics, rows } = await runTurn({ tts: neverContentTts(), config: testConfig() });
+    const { metrics, rows } = await runTurn({ tts: neverContentTts() }); // B6：不显式传 config——runTurn 缺省含 fillerDelayMs=0
     expect(metrics.filler_played).toBe(true);
     expect(metrics.total_first_audio_ms).not.toBeNull(); // filler 计入历史口径
     expect(metrics.first_content_audio_ms).toBeNull(); // 没有正文音频，不虚构

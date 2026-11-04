@@ -82,6 +82,8 @@ export interface ActiveTurn {
   /** 完整下发的句子，不代表客户端已播放，更不代表用户已听。 */
   sentText: string;
   pcmStarted: boolean;
+  /** B6：挂起中的延迟 filler 取消柄（正文首音/出错/收尾路径调用；无挂起=null） */
+  fillerCancel?: (() => void) | null;
   written: boolean;
 }
 
@@ -107,6 +109,8 @@ export interface ReplyPipelineDeps {
   tts: TtsProvider;
   core: CoreBridge;
   fillers: FillerManager;
+  /** B6：filler 延迟阈值 ms（默认 2000；首音在阈值内到达则不插） */
+  fillerDelayMs?: number;
 }
 
 export class ReplyPipeline {
@@ -157,9 +161,16 @@ export class ReplyPipeline {
       }
     })();
 
-    try {
-      // thinking 期间可插 filler
+    // B6（2026-11-04，执行稿 B6）：filler 延迟插播——正文首音在阈值内到达则不插
+    // （不合语境的"嗯嗯/好好"比沉默更差；1s 罐头接不住 9-18s 首音延迟，先止住错插）。
+    // turn.pcmStarted 由任何 sendAudioChunk（含 filler 自身）置位=天然去重。
+    let fillerTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      fillerTimer = null;
       this.maybePlayFiller(turn);
+    }, this.deps.fillerDelayMs ?? 2000);
+    const cancelFiller = (): void => { if (fillerTimer) { clearTimeout(fillerTimer); fillerTimer = null; } };
+    turn.fillerCancel = cancelFiller;
+    try {
 
       for await (const item of sentenceQueue) {
         for await (const chunk of item.eager) {
@@ -184,6 +195,7 @@ export class ReplyPipeline {
         void this.deps.core.cancel(turn.turnId).catch(() => undefined);
         await joined;
       }
+      cancelFiller();
       if (error instanceof TurnAbortedError || turn.aborted) return { status: 'aborted' };
       const isTts = error instanceof ProviderError && error.code === 'tts_failed';
       return { status: 'failed', kind: isTts ? 'tts' : 'core', error };
@@ -192,6 +204,7 @@ export class ReplyPipeline {
       failureAbort.abort();
       await Promise.all(synthesizers.map(synthesizer => synthesizer.settled()));
     }
+    cancelFiller();
     return { status: 'ok' };
   }
 
@@ -303,6 +316,7 @@ export class ReplyPipeline {
    * filler 只进历史首音口径（audio_play_request），正文首音指标不再被 filler 污染。 */
   private sendAudioChunk(turn: ActiveTurn, chunk: PcmChunk, kind: 'filler' | 'content' = 'content'): void {
     if (turn.aborted) throw new TurnAbortedError();
+    if (kind === 'content' && turn.fillerCancel) { turn.fillerCancel(); turn.fillerCancel = null; } // B6：正文首音=取消挂起 filler
     const first = !turn.pcmStarted;
     turn.pcmStarted = true;
     if (first) this.port.onFirstAudio(turn);

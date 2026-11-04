@@ -96,7 +96,8 @@ export class CallSession {
         profile: deps.profile,
         tts: deps.voice.tts,
         core: deps.core,
-        fillers: deps.fillers
+        fillers: deps.fillers,
+        fillerDelayMs: deps.config.fillerDelayMs
       },
       {
         sendJson: (message, turn) => {

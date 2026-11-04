@@ -75,6 +75,8 @@ export interface SirenConfig {
   mailboxName: string;
 
   fillerEnabled: boolean;
+  /** B6：filler 延迟阈值 ms——正文首音在阈值内到达则不插（默认 2000） */
+  fillerDelayMs: number;
   partialGraceMs: number;
   callTokenTtlS: number;
   /** 客户端 playback_drained ACK 超时（P0-4，0 = 不等待） */
@@ -241,6 +243,7 @@ function resolveCoreSection(env: EnvSource) {
 function resolveRealtimeTunables(env: EnvSource) {
   return {
     fillerEnabled: bool(env, 'FILLER_ENABLED', false),
+    fillerDelayMs: Math.max(0, num(env, 'FILLER_DELAY_MS', 2000)),
     partialGraceMs: num(env, 'PARTIAL_GRACE_MS', 450),
     callTokenTtlS: num(env, 'CALL_TOKEN_TTL_S', 120),
     playbackDrainTimeoutMs: num(env, 'PLAYBACK_DRAIN_TIMEOUT_MS', 4000),
