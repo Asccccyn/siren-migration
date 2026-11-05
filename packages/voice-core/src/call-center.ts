@@ -187,7 +187,7 @@ export class CallCenter {
    *  Siren 是通话生死正本：db_status 来自 call_sessions 持久行（destroy/断线/
    *  重启 endAllActive 都收敛为 ended），session_active 表示 WS 会话仍在。
    *  只报事实，不替 est 判定"预约是否值得保留"。 */
-  describeCall(callId: string): { call_id: string; db_status: 'active' | 'ended' | 'unknown'; session_active: boolean; audio_finalized: boolean; ended_at: number | null } | null {
+  describeCall(callId: string): { call_id: string; db_status: 'active' | 'ended' | 'unknown'; session_active: boolean; audio_finalized: boolean; ended_at: number | null; started_at: number | null } | null {
     const row = this.deps.sessionsRepo?.findById(callId);
     const ended = row?.status === 'ended' || row?.status === 'error';
     const sessionActive = this.sessions.has(callId);
@@ -195,6 +195,10 @@ export class CallCenter {
       call_id: callId,
       db_status: row ? (ended ? 'ended' : 'active') : 'unknown',
       session_active: sessionActive,
+      // 生命周期重构（复核 20261104 R3）：started_at=WS 会话真实建立的持久事实
+      // （createSession 时 markStarted 写入；建呼预留为 null）。est 不再用
+      // "是否收到 register 通知"猜测"是否建立过通话"——直接查询本权威事实。
+      started_at: row?.started_at ?? null,
       // WS 关闭会先记 ended；取消回收和音频保存仍由现有 settled 工作持有。
       audio_finalized: ended && !sessionActive && !this.retiring.has(callId),
       ended_at: row?.ended_at ?? null
