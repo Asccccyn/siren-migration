@@ -54,6 +54,10 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
     let partMimeType = 'application/octet-stream';
     const fields: Record<string, string> = {};
     let saved = false;
+    // P7（四仓审计 20261106）：最外层 finally 覆盖**全部**出口——解析早退（多文件 400、
+    // 解析异常 413/400、缺文件 400）与 ASR 各出口统一清理落盘临时文件；removeTmpFile
+    // 幂等（force+catch），与内层 finally 双删无害。不依赖两小时启动清残兜底请求收尾。
+    try {
     try {
       // F04：必须在 parts 循环内消费/落盘文件流——先收集 part 再统一 toBuffer
       // 会让 busboy 缓冲写满后与消费者互等，256 KiB 起即挂起
@@ -130,6 +134,9 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
       }
       logger.warn('transcribe_route_failed', errorFields(error));
       await reply.code(500).send({ error: 'internal' });
+    } finally {
+      if (tmpPath) await removeTmpFile(tmpPath);
+    }
     } finally {
       if (tmpPath) await removeTmpFile(tmpPath);
     }
