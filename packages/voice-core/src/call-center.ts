@@ -183,6 +183,21 @@ export class CallCenter {
     return this.sessions.get(callId);
   }
 
+  /** P3（四仓审计 20261106，V03）：终止预留——准备期挂断（已建 call 但尚未连 WS、
+   *  无 CallSession，只有 token 预留与 active 行）也由正本承接：撤握手资格、写
+   *  权威 ended、通知宿主生命周期。迟到握手因 token 已撤被拒（4001），不复活已
+   *  终止的预约。已建会话的挂断语义不变（柔性 drain/linger 归 CallSession.requestHangup）。 */
+  terminateReservation(callId: string): 'terminated' | 'session_active' | 'not_found' {
+    if (this.sessions.has(callId)) return 'session_active';
+    const row = this.deps.sessionsRepo?.findById(callId);
+    if (!row || row.status !== 'active') return 'not_found';
+    this.tokens.revokeByCall(callId);
+    this.deps.sessionsRepo?.markEnded(callId, Date.now(), 'ended');
+    this.deps.callLifecycle?.end(callId, row.conversation_id ?? null);
+    this.deps.logger.info('call_reservation_terminated', { call_id: callId });
+    return 'terminated';
+  }
+
   /** JV-04（联合审计 2026-10-26）：会话事实查询——est 对账用（只读）。
    *  Siren 是通话生死正本：db_status 来自 call_sessions 持久行（destroy/断线/
    *  重启 endAllActive 都收敛为 ended），session_active 表示 WS 会话仍在。

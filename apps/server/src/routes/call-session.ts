@@ -41,7 +41,17 @@ export function registerCallSessionRoutes(app: FastifyInstance, deps: CallSessio
   app.post('/v1/calls/:callId/hangup-request', async (request, reply) => {
     const { callId } = request.params as { callId: string };
     const session = deps.callCenter.getSession(callId);
-    if (!session) { await reply.code(404).send({ error: 'call_not_found' }); return; }
+    if (!session) {
+      // P3（四仓审计 20261106，V03）：准备期（预留已建、尚未连 WS）挂断由正本承接——
+      // 撤 token+写权威 ended+通知宿主；不再 404 丢失结束意图（旧实现迟到握手可复活）
+      const terminated = deps.callCenter.terminateReservation(callId);
+      if (terminated === 'terminated') {
+        await reply.code(200).send({ call_id: callId, accepted: true, state: 'ended', reservation_terminated: true });
+        return;
+      }
+      await reply.code(404).send({ error: 'call_not_found' });
+      return;
+    }
     const out = session.requestHangup();
     await reply.code(200).send({ call_id: callId, ...out, note: '已接受结束意图；等待最后正文播放完成后按 linger 收口，她开口则取消' });
   });
