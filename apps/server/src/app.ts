@@ -174,7 +174,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
               if (!conversationId) return; // est 立册需要 conversation_id；无上下文通话如实不通知
               notify('/v1/calls', 'POST', { call_id: callId, conversation_id: conversationId }, 'register');
             },
-            end: (callId) => notify(`/v1/calls/${encodeURIComponent(callId)}`, 'DELETE', undefined, 'end')
+            end: (callId, _conversationId, hadSession) =>
+              // RV02（复审 20261106）：end 通知体携带 had_session 正本事实——宿主据此判定
+              // 是否产生"真实通话结束"事实；预留终止（从未连 WS）不再被误读为真实会话结束。
+              notify(`/v1/calls/${encodeURIComponent(callId)}`, 'DELETE', { had_session: hadSession }, 'end')
           };
         })()
       : undefined

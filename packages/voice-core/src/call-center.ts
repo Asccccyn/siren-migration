@@ -38,10 +38,13 @@ export interface CallCenterDeps {
   /** F-04（跨仓预审 2026-10-25）：est 通话策略投影的生命周期回调——会话注册/
    *  结束时通知宿主（POST/DELETE /v1/calls，幂等）。fire-and-forget：通知失败
    *  不影响 Siren 自身会话生死（Siren 是通话正本，est 只是策略投影消费方）。
-   *  复用 core 桥同源配置（同 peer 同凭据），不新增第二套地址/密钥。 */
+   *  复用 core 桥同源配置（同 peer 同凭据），不新增第二套地址/密钥。
+   *  RV02（复审 20261106）：end 携带 hadSession——该 call 是否真实建立过 WS 会话的
+   *  正本事实（onDestroyed=true；预留终止=call_sessions.started_at）。宿主以此判定
+   *  是否产生"真实通话结束"事实，不得再把任何 end 通知当真实会话证据。 */
   callLifecycle?: {
     register(callId: string, conversationId: string | null): void;
-    end(callId: string, conversationId: string | null): void;
+    end(callId: string, conversationId: string | null, hadSession: boolean): void;
   };
 }
 
@@ -171,7 +174,7 @@ export class CallCenter {
         const settled = s.settled();
         this.retiring.set(s.callId, settled);
         void settled.then(() => this.retiring.delete(s.callId));
-        this.deps.callLifecycle?.end(s.callId, s.conversationId);
+        this.deps.callLifecycle?.end(s.callId, s.conversationId, true);
       }
     });
     this.sessions.set(params.callId, session);
@@ -186,14 +189,16 @@ export class CallCenter {
   /** P3（四仓审计 20261106，V03）：终止预留——准备期挂断（已建 call 但尚未连 WS、
    *  无 CallSession，只有 token 预留与 active 行）也由正本承接：撤握手资格、写
    *  权威 ended、通知宿主生命周期。迟到握手因 token 已撤被拒（4001），不复活已
-   *  终止的预约。已建会话的挂断语义不变（柔性 drain/linger 归 CallSession.requestHangup）。 */
+   *  终止的预约。已建会话的挂断语义不变（柔性 drain/linger 归 CallSession.requestHangup）。
+   *  RV02（复审 20261106）：通知携带 hadSession（=started_at 持久事实）——从未连接的
+   *  预留取消不冒充真实通话结束。 */
   terminateReservation(callId: string): 'terminated' | 'session_active' | 'not_found' {
     if (this.sessions.has(callId)) return 'session_active';
     const row = this.deps.sessionsRepo?.findById(callId);
     if (!row || row.status !== 'active') return 'not_found';
     this.tokens.revokeByCall(callId);
     this.deps.sessionsRepo?.markEnded(callId, Date.now(), 'ended');
-    this.deps.callLifecycle?.end(callId, row.conversation_id ?? null);
+    this.deps.callLifecycle?.end(callId, row.conversation_id ?? null, row.started_at != null);
     this.deps.logger.info('call_reservation_terminated', { call_id: callId });
     return 'terminated';
   }
