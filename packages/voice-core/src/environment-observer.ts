@@ -265,7 +265,8 @@ export class EnvironmentObserver {
     const endSample = this.window.endPosition ?? 0;
     const from = new Date(this.windowStartedAt ?? now).toISOString();
     const to = new Date((this.windowStartedAt ?? now) + (endSample - startSample) / this.deps.sampleRate * 1000).toISOString();
-    this.discardWindow('coverage_gap');
+    this.window.clear();
+    this.windowStartedAt = null;
     return { from, to };
   }
 

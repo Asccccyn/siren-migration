@@ -68,9 +68,10 @@ export class CallTurnLedger {
     return record.userAudioSave;
   }
 
-  /** 回复音频：生成侧事实，合成收口即留档 */
-  archiveReply(plan: ResponsePlan, framesBySegment: Map<string, Buffer[]>): void {
-    this.deps.track(this.recorder.archiveReply(plan, framesBySegment, this.deps.outputSampleRate, plan.text));
+  /** 回复音频：生成侧事实，合成收口即留档；完成后回调释放临时 PCM 缓冲 */
+  archiveReply(plan: ResponsePlan, framesBySegment: Map<string, Buffer[]>, onFinished?: () => void): void {
+    const task = this.recorder.archiveReply(plan, framesBySegment, this.deps.outputSampleRate, plan.text).finally(() => onFinished?.());
+    this.deps.track(task);
   }
 
   /**

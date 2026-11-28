@@ -105,6 +105,21 @@ export class SegmentSynthesizer {
     return new Promise((resolve) => this.budgetWaiters.push(resolve));
   }
 
+  /** 唤醒等待预算的调用方（如明确舍弃释放了待合成片段积压） */
+  wakeBudget(): void {
+    this.notifyBudget();
+  }
+
+  /** 回复音频留档完成后释放该回复的临时 PCM，避免长通话 5 分钟后停止留档 */
+  evictReplyFrames(segmentIds: string[]): void {
+    for (const segmentId of segmentIds) {
+      const frames = this.replyFrames.get(segmentId);
+      if (!frames) continue;
+      for (const frame of frames) this.retainedBytes = Math.max(0, this.retainedBytes - frame.length);
+      this.replyFrames.delete(segmentId);
+    }
+  }
+
   /** 明确舍弃：取消该片段排队中/运行中的合成 */
   abortSegment(segmentId: string): void {
     this.cancels.get(segmentId)?.abort();
@@ -209,7 +224,7 @@ export class SegmentSynthesizer {
     }
   }
 
-  /** 一次合成尝试：把 provider 的输出交给分帧器，结束后补齐尾量 */
+  /** 一次合成尝试：把 provider 的输出交给分帧器，结束后补齐尾量；严格执行 segmentMaxAudioMs 预算 */
   private async runAttempt(mode: 'stream' | 'batch', plan: ResponsePlan, segment: OutputSegment, signal: AbortSignal, framer: Pcm16Framer, onFinish: (completeness: TtsCompleteness) => void): Promise<void> {
     const request: TtsRequest = {
       text: segment.text,
@@ -220,19 +235,63 @@ export class SegmentSynthesizer {
       sampleRate: REALTIME_OUTPUT_SAMPLE_RATE,
       language: this.deps.profile.language
     };
+    const maxAudioMs = this.deps.output.segmentMaxAudioMs;
     await this.deps.synthesize(this.deps.callId, signal, async (runSignal) => {
-      if (mode === 'stream') {
-        for await (const chunk of this.deps.tts.synthesizeStream(request, runSignal)) {
-          if (chunk.finish) onFinish(chunk.finish.completeness);
-          this.deps.metricsOf(plan.responseId)?.mark('tts_first_chunk');
-          framer.push(chunk.audio, chunk.sampleRate);
+      const attemptController = new AbortController();
+      const forwardAbort = (): void => attemptController.abort(runSignal.reason);
+      if (runSignal.aborted) attemptController.abort(runSignal.reason);
+      else runSignal.addEventListener('abort', forwardAbort, { once: true });
+      let truncatedByBudget = false;
+      const pushWithinBudget = (audio: Buffer, sampleRate: number): boolean => {
+        if (!(maxAudioMs > 0)) {
+          framer.push(audio, sampleRate);
+          return false;
         }
-      } else {
-        const result = await this.deps.tts.synthesize(request, runSignal);
-        onFinish(result.completeness ?? 'unconfirmed');
-        framer.push(result.audio, result.sampleRate);
+        const maxSamples = Math.max(1, Math.floor((sampleRate * maxAudioMs) / 1000));
+        const remainingSamples = maxSamples - framer.emittedSamples;
+        if (remainingSamples <= 0) {
+          truncatedByBudget = true;
+          return true;
+        }
+        const maxBytes = remainingSamples * 2;
+        if (audio.length > maxBytes) {
+          framer.push(audio.subarray(0, maxBytes), sampleRate);
+          truncatedByBudget = true;
+          return true;
+        }
+        framer.push(audio, sampleRate);
+        return false;
+      };
+      try {
+        if (mode === 'stream') {
+          for await (const chunk of this.deps.tts.synthesizeStream(request, attemptController.signal)) {
+            if (chunk.finish) onFinish(chunk.finish.completeness);
+            this.deps.metricsOf(plan.responseId)?.mark('tts_first_chunk');
+            if (pushWithinBudget(chunk.audio, chunk.sampleRate)) {
+              onFinish('truncated');
+              this.log.warn('segment_audio_budget_truncated', { segment_id: segment.segmentId, max_audio_ms: maxAudioMs });
+              attemptController.abort();
+              break;
+            }
+          }
+        } else {
+          const result = await this.deps.tts.synthesize(request, attemptController.signal);
+          onFinish(result.completeness ?? 'unconfirmed');
+          if (pushWithinBudget(result.audio, result.sampleRate)) {
+            onFinish('truncated');
+            this.log.warn('segment_audio_budget_truncated', { segment_id: segment.segmentId, max_audio_ms: maxAudioMs });
+          }
+        }
+        framer.flush();
+      } catch (error) {
+        if (truncatedByBudget && !runSignal.aborted) {
+          framer.flush();
+          return;
+        }
+        throw error;
+      } finally {
+        runSignal.removeEventListener('abort', forwardAbort);
       }
-      framer.flush();
     });
   }
 

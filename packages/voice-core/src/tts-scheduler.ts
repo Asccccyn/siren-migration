@@ -157,6 +157,8 @@ export class TtsScheduler {
       signal?.addEventListener('abort', job.onQueuedAbort, { once: true });
       this.queue.push(job);
       this.pump();
+      // 若 pump 已同步启动该任务，无需再挂排队超时计时器
+      if (!this.queue.includes(job)) return;
       const long = LONG_RUNNING.has(options.source);
       const queueTimeoutMs = options.queueTimeoutMs ?? (long ? this.defaults.longJobQueueTimeoutMs : this.defaults.queueTimeoutMs);
       waitTimer = setTimeout(() => {
@@ -221,6 +223,11 @@ export class TtsScheduler {
       },
       (error: unknown) => {
         finish();
+        // 推理期限触发的超时优先向上传递 TtsRunTimeoutError（provider_timeout），不被 provider 改写成泛化 tts_failed
+        if (controller.signal.aborted && controller.signal.reason instanceof TtsRunTimeoutError) {
+          job.reject(controller.signal.reason);
+          return;
+        }
         job.reject(error);
       }
     );

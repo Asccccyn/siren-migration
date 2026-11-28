@@ -131,9 +131,25 @@ export class InputCoordinator {
     if (this.turn) this.turn.onAudio(pcm, range);
   }
 
-  /** 静音前的显式收口：有话就交棒，没话就作废 */
-  async finalizeNow(): Promise<void> {
-    if (this.turn?.isActive) await this.turn.finalizeNow();
+  /** 静音前的显式收口：明确等待/未完成时不强行交棒，其余有话就交棒、没话就作废 */
+  async finalizeNow(options?: { respectExplicitWait?: boolean }): Promise<void> {
+    if (!this.turn?.isActive) return;
+    if (options?.respectExplicitWait && this.turn.isWaitingForContinuation) return;
+    await this.turn.finalizeNow();
+  }
+
+  /** 客户端更换采集实例（capture_id 切换）：旧回合不能跨 0 起点继续追加，先收口再开启新采集坐标 */
+  onCaptureRestarted(): void {
+    const record = this.record;
+    if (record && !record.written) {
+      if (!record.userText) record.userText = record.draftText;
+      this.host.ledger.write(record, 'interrupted');
+      void this.host.ledger.archiveUserAudio(record);
+    }
+    this.turn?.destroy();
+    this.turn = null;
+    this.record = null;
+    this.host.onStateChanged();
   }
 
   /** 通话终结：未提交回合的已识别草稿留档（不冒充已提交的原话），之后静默作废 */

@@ -260,10 +260,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     ttsQueue: () => providers.ttsScheduler.pending(),
     localTts: providers.localTtsHealth
   });
+  const voiceDesignUseRealtime = providers.active.realtimeTts === 'local' && providers.active.asyncTts !== 'local';
   const voiceDesign = new VoiceDesignService({
     voiceDesign: providers.voiceDesign,
-    tts: providers.asyncTts,
-    activeTtsName: providers.active.asyncTts,
+    tts: voiceDesignUseRealtime ? providers.realtimeTts : providers.asyncTts,
+    activeTtsName: voiceDesignUseRealtime ? providers.active.realtimeTts : providers.active.asyncTts,
     ttsScheduler: providers.ttsScheduler,
     profiles,
     assetsRepo,

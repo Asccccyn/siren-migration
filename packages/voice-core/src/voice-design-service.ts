@@ -101,7 +101,7 @@ export class VoiceDesignService {
     const wav = buildWav(designed.audio, designed.sampleRate);
     const durationMs = pcmDurationMs(designed.audio.length, designed.sampleRate);
     const assetId = `vref_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
-    const objectKey = buildObjectKey('voice-ref', params.profileId, assetId, 'wav');
+    const objectKey = buildObjectKey('voice-ref', params.profileId, 'wav', assetId);
     const checksum = createHash('sha256').update(wav).digest('hex');
     await this.deps.store.put(objectKey, wav, 'audio/wav');
     this.deps.assetsRepo.insert({

@@ -191,8 +191,8 @@ export class CallSession {
         onModelState: (state, responseId) => this.onModelState(state, responseId),
         onQueueMaybeEmpty: () => this.onOutputMaybeEmpty(),
         onResponseSynthesized: (plan) => {
-          // 回复音频是生成侧事实：合成收口即留档，不等客户端的播放回执
-          this.ledger.archiveReply(plan, this.output.replyFrames);
+          // 回复音频是生成侧事实：合成收口即留档，不等客户端的播放回执；留档后释放该回复的临时 PCM 缓冲
+          this.ledger.archiveReply(plan, this.output.replyFrames, () => this.output.evictReplyFrames(plan));
         },
         onResponseSettled: (plan) => this.onResponseSettled(plan)
       }
@@ -249,6 +249,12 @@ export class CallSession {
         this.handleReady(message.protocol, message.capabilities);
         break;
       case 'capture': {
+        if (message.event === 'started' && this.guard.hasCapture && this.guard.currentCaptureId !== message.capture_id) {
+          // 更换采集实例（位置归零）：先隔离旧输入回合与环境窗口，防止单调位置冲突
+          this.input.onCaptureRestarted();
+          this.deps.environment?.setPaused(true);
+          this.deps.environment?.setPaused(this.muted);
+        }
         const endReason = this.media.onCapture(message);
         if (!endReason) break;
         this.guard.reset();
@@ -259,6 +265,7 @@ export class CallSession {
         this.handleMediaReady(message);
         break;
       case 'input_start':
+        if (this.muted) break;
         this.input.start(message.input_id, message.onset_pos);
         break;
       case 'voice':
@@ -268,6 +275,7 @@ export class CallSession {
         this.setMuted(message.muted, message.pos);
         break;
       case 'playback':
+        this.output.onPlaybackState(message.state);
         this.deps.environment?.onPlaybackState(message.state === 'playing');
         break;
       case 'playback_progress':
@@ -288,9 +296,9 @@ export class CallSession {
     }
   }
 
-  /** 上行二进制帧：通话期间持续到达（char播放期间也到达） */
+  /** 上行二进制帧：通话期间持续到达（char播放期间也到达）；静音期间忽略在途残帧 */
   handleBinary(pcm: Buffer): void {
-    if (this.closed || this.closing || !this.guard.hasCapture) return;
+    if (this.closed || this.closing || this.muted || !this.guard.hasCapture) return;
     const range = this.guard.append(pcm);
     this.deps.environment?.onAudio(pcm, range);
     this.input.onAudio(pcm, range);
@@ -343,10 +351,11 @@ export class CallSession {
   // 协议握手与接通
   // -------------------------------------------------------------------------
 
-  private handleReady(clientProtocol: number | undefined, _capabilities: Partial<ClientWsCapabilities> | undefined): void {
-    if (clientProtocol !== WS_PROTOCOL_VERSION) {
-      // 旧客户端按旧取消语义接入会破坏续播链：明确拒绝并要求刷新，不悄悄放行
-      this.log.warn('ws_protocol_version_mismatch', { client_protocol: clientProtocol ?? null, server_protocol: WS_PROTOCOL_VERSION });
+  private handleReady(clientProtocol: number | undefined, capabilities: Partial<ClientWsCapabilities> | undefined): void {
+    const missingCaps = capabilities !== undefined && (capabilities.continuous_capture === false || capabilities.playback_cursor === false);
+    if (clientProtocol !== WS_PROTOCOL_VERSION || missingCaps) {
+      // 旧客户端或缺少必需能力按旧取消语义接入会破坏续播链：明确拒绝并要求刷新，不悄悄放行
+      this.log.warn('ws_protocol_version_mismatch', { client_protocol: clientProtocol ?? null, server_protocol: WS_PROTOCOL_VERSION, missing_caps: missingCaps });
       this.downlink.sendJson({ t: 'error', code: 'unsupported_protocol', message: `client protocol ${clientProtocol ?? 'unknown'} is not supported; refresh the page` });
       this.deps.close(WS_CLOSE_CODES.UNSUPPORTED_PROTOCOL, 'unsupported client protocol');
       return;
@@ -374,12 +383,15 @@ export class CallSession {
   }
 
   private handleMediaReady(message: Extract<ClientWsMessage, { t: 'media_ready' }>): void {
-    if (!this.media.markReady(message.capture_id, message.output, message.detail)) return;
-    if (this.stateMachine.is('idle')) this.stateMachine.transition('active');
-    this.downlink.sendJson({ t: 'state', state: 'active' });
-    // 接通开场占用初始静默段的机会（没有宿主会话上下文的通话没有开场机会）；
-    // 事件先入队即返回，开场话轮由宿主队列调度
-    if (this.deps.conversationId) this.proactive.openCall(this.media.connectedEventId);
+    const status = this.media.markReady(message.capture_id, message.output, message.detail);
+    if (status === 'invalid') return;
+    if (status === 'confirmed') {
+      if (this.stateMachine.is('idle')) this.stateMachine.transition('active');
+      this.downlink.sendJson({ t: 'state', state: 'active' });
+      // 接通开场占用初始静默段的机会（没有宿主会话上下文的通话没有开场机会）；
+      // 事件先入队即返回，开场话轮由宿主队列调度
+      if (this.deps.conversationId) this.proactive.openCall(this.media.connectedEventId);
+    }
     this.updateProactive();
   }
 
@@ -391,10 +403,10 @@ export class CallSession {
     if (this.muted === muted) return;
     this.muted = muted;
     if (muted) {
-      // 静音同时作用于用户输入与环境采集：有话就按已说的交棒，没话就作废；解除静音从新边界开始，
-      // 不补发静音期间的音频
+      // 静音同时作用于用户输入与环境采集：明确等待/未完成时不强行提交，其余按已说的交棒；
+      // 解除静音从新边界开始，不补发静音期间的音频
       this.deps.environment?.setPaused(true);
-      void this.input.finalizeNow().catch(() => undefined);
+      void this.input.finalizeNow({ respectExplicitWait: true }).catch(() => undefined);
     } else {
       // 客户端采样位置在静音期间继续前进：记为缺口并按客户端位置重新对齐
       if (pos > this.guard.position) this.guard.markGap(pos);

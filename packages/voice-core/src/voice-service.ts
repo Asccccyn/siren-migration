@@ -58,6 +58,8 @@ export interface SpeakParams {
   ttsScript?: string;
   voiceProfileId?: string;
   emotion?: SirenEmotion;
+  /** 语气/表达方向（如"轻声温柔，放慢一点"；支持方向控制的 provider 直接透传） */
+  expression?: string;
   speed?: number;
   conversationId?: string;
   messageId?: string;
@@ -73,6 +75,7 @@ export interface SynthesizeParams {
   ttsScript?: string;
   voiceProfileId?: string;
   emotion?: string;
+  expression?: string;
   speed?: number;
   format?: AudioFormat;
   language?: string;
@@ -183,6 +186,7 @@ export class VoiceService {
       ttsScript: params.ttsScript,
       voiceProfileId: params.voiceProfileId,
       emotion: parseEmotion(params.emotion),
+      expression: params.expression,
       speed: params.speed,
       language: params.language,
       messageId: params.operationId,
@@ -224,7 +228,9 @@ export class VoiceService {
     const profile = this.resolveProfile(params.voiceProfileId);
     assertTtsProfileCompatible(profile, this.deps.asyncTtsName);
     const emotion = params.emotion ?? profile.defaultEmotion;
-    const style = resolveStyle(profile, { emotion, speed: params.speed });
+    const baseStyle = resolveStyle(profile, { emotion, speed: params.speed });
+    const expression = params.expression?.trim() || baseStyle.direction || null;
+    const style = expression ? { ...baseStyle, direction: expression } : baseStyle;
     const format: AudioFormat = params.format ?? 'mp3';
     const synthesized = await this.synthesizeSpeech({
       text: params.text,
@@ -277,6 +283,10 @@ export class VoiceService {
       transcript: null,
       objectKey,
       checksum: createHash('sha256').update(synthesized.audio).digest('hex'),
+      completeness: synthesized.completeness === 'complete' ? 'complete' : synthesized.completeness === 'truncated' ? 'partial' : undefined,
+      modelRevision: profile.provider === 'local' ? (this.deps.config.localTts.modelRevision || null) : null,
+      profileVersion: profile.version ?? null,
+      expression,
       createdAt: Date.now()
     };
     const { inserted, existing } = this.deps.assetsRepo.insert(record);

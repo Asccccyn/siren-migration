@@ -181,6 +181,14 @@ export class InputTurn {
     if (this.current?.state === 'open' && this.wantsRoll) this.rollCurrent();
   }
 
+  /** 当前草稿是否属于明确等待或明显未完成（静音时不强行提交给模型） */
+  get isWaitingForContinuation(): boolean {
+    const text = this.draft.text.trim();
+    if (!text) return false;
+    const evaluation = this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText }, 0);
+    return evaluation.verdict === 'explicit_wait' || evaluation.verdict === 'incomplete';
+  }
+
   /** 静音/挂断前的显式收口：有话就交棒，没话就作废 */
   async finalizeNow(): Promise<void> {
     if (this.state !== 'open') return;
@@ -243,16 +251,18 @@ export class InputTurn {
       .connect()
       .then(() => {
         if (!slot.session.isReady) {
-          // 建连失败：本流没有任何结果。用回合自己保留的音频按同一边界重开一条（至多一次），
-          // 仍失败则明确报识别失败——不让用户对着一条死连接说完一整句。
+          // 建连失败/超时/预缓冲溢出：本流没有任何结果。用回合自己保留的音频按同一边界重开一条（至多一次），
+          // 仍失败则明确报 asr_timeout / asr_failed——不让用户对着一条死连接说完一整句。
           if (slot.state !== 'open') return;
+          const connectErr = slot.session.error;
+          const isTimeout = connectErr instanceof Error && 'code' in connectErr && (connectErr as { code?: unknown }).code === 'provider_timeout';
           slot.state = 'cancelled';
           slot.session.abort();
-          if (attempt >= 2) {
-            this.fail('asr_failed');
+          if (attempt >= 2 || slot.session.didOverflow) {
+            this.fail(isTimeout ? 'asr_timeout' : 'asr_failed');
             return;
           }
-          this.log.warn('asr_connect_failed_retry', { stream_index: slot.index, ms: Date.now() - connectStartedAt });
+          this.log.warn('asr_connect_failed_retry', { stream_index: slot.index, ms: Date.now() - connectStartedAt, timeout: isTimeout });
           const slice = this.audio.sliceFrom(fromPos);
           this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now, attempt + 1);
           return;
@@ -292,6 +302,10 @@ export class InputTurn {
     if (ageMs >= streamHardMaxMs) {
       slot.boundaryRisk = true;
       this.rollCurrent();
+      // 持续讲话越过硬上限时必须立即按边界续开下一条流，不能停在 current=null 丢弃后半段语音（§6.6）
+      if (this.voiced && this.state === 'open') {
+        this.openStream(this.streamBoundaryPos, null, this.streamBoundaryPos, Date.now());
+      }
       return;
     }
     if (ageMs >= streamSoftMaxMs) this.wantsRoll = true;
@@ -334,7 +348,10 @@ export class InputTurn {
     const evaluation = this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText }, silenceMs);
     this.deps.hooks.onState(evaluation.state);
     if (evaluation.action === 'cancel_empty') {
-      this.cancel('no_speech');
+      // 有在途识别流时必须先 end() 收齐终稿，避免"嗯/好/对"等短词尚未出 partial 就被误判成空噪声；
+      // 终稿仍为空或连接超时会在 beginFinalize 里如实按 no_speech / asr_timeout 收口
+      if (this.current?.state === 'open') void this.beginFinalize();
+      else this.cancel('no_speech');
     } else if (evaluation.action === 'handoff') {
       void this.beginFinalize();
     }

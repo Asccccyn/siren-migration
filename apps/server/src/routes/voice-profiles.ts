@@ -64,6 +64,9 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
       await reply.code(400).send({ error: 'invalid_body', details: parsed.error.issues.map((i) => i.message) });
       return;
     }
+    const cancel = new AbortController();
+    const onClose = (): void => { if (!reply.raw.writableEnded) cancel.abort(); };
+    reply.raw.on('close', onClose);
     try {
       const result = await deps.voiceDesign.designAndSave({
         profileId: parsed.data.profile_id,
@@ -74,7 +77,7 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
         defaultDirection: parsed.data.default_direction,
         defaultEmotion: parsed.data.default_emotion,
         language: parsed.data.language
-      });
+      }, cancel.signal);
       await reply.code(201).send({
         profile: {
           id: result.profile.id,
@@ -88,14 +91,23 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
         capabilities: result.capabilities
       });
     } catch (error) {
+      if (cancel.signal.aborted) {
+        await reply.code(499).send({ error: 'client_closed' });
+        return;
+      }
       await sendVoiceDesignError(reply, error);
+    } finally {
+      reply.raw.off('close', onClose);
     }
   });
 
   app.post('/v1/voice-profiles/:id/rebuild', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const cancel = new AbortController();
+    const onClose = (): void => { if (!reply.raw.writableEnded) cancel.abort(); };
+    reply.raw.on('close', onClose);
     try {
-      const updated = await deps.voiceDesign.rebuildVoice(id);
+      const updated = await deps.voiceDesign.rebuildVoice(id, cancel.signal);
       await reply.code(200).send({
         profile_id: updated.id,
         version: updated.version ?? 1,
@@ -103,7 +115,13 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
         rebuilt: true
       });
     } catch (error) {
+      if (cancel.signal.aborted) {
+        await reply.code(499).send({ error: 'client_closed' });
+        return;
+      }
       await sendVoiceDesignError(reply, error);
+    } finally {
+      reply.raw.off('close', onClose);
     }
   });
 
@@ -114,13 +132,16 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
       await reply.code(400).send({ error: 'invalid_body', details: parsed.error.issues.map((i) => i.message) });
       return;
     }
+    const cancel = new AbortController();
+    const onClose = (): void => { if (!reply.raw.writableEnded) cancel.abort(); };
+    reply.raw.on('close', onClose);
     try {
       const preview = await deps.voiceDesign.previewVoice({
         profileId: id,
         text: parsed.data.text,
         direction: parsed.data.direction,
         emotion: parsed.data.emotion
-      });
+      }, cancel.signal);
       await reply
         .code(200)
         .header('content-type', 'audio/wav')
@@ -129,7 +150,13 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
         .header('x-siren-profile-version', String(preview.profileVersion))
         .send(preview.audioWav);
     } catch (error) {
+      if (cancel.signal.aborted) {
+        await reply.code(499).send({ error: 'client_closed' });
+        return;
+      }
       await sendVoiceDesignError(reply, error);
+    } finally {
+      reply.raw.off('close', onClose);
     }
   });
 }

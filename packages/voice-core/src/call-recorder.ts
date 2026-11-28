@@ -126,10 +126,15 @@ export class CallTurnRecorder {
     const spoken: string[] = [];
     let complete = plan.textClosed && !plan.truncated;
     for (const segment of plan.segments) {
+      if (segment.state === 'failed' || segment.state === 'cancelled' || (segment.completeness !== null && segment.completeness !== 'complete')) {
+        complete = false;
+      }
       const frames = framesBySegment.get(segment.segmentId) ?? [];
-      if (frames.length === 0) continue;
+      if (frames.length === 0) {
+        if (segment.kind === 'content') complete = false;
+        continue;
+      }
       chunks.push(...frames);
-      if (segment.completeness !== 'complete' || segment.state === 'failed') complete = false;
       if (segment.kind === 'content') spoken.push(segment.text);
     }
     if (chunks.length === 0) return Promise.resolve(null);

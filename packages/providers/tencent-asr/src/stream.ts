@@ -70,6 +70,7 @@ export class TencentStreamAsrProvider implements StreamAsrProvider {
         endpoint: this.config.endpoint,
         engineModelType: this.config.engineModelType,
         ttlS: this.config.signatureTtlS ?? 3600,
+        hotwordId: this.config.hotwordId,
         hotwords: options.hotwords,
         hotwordWeight: this.config.hotwordWeight
       },

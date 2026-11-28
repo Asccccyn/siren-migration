@@ -57,6 +57,11 @@ type WsItem =
 
 const ABORTED = (): ProviderError => new ProviderError('tts_failed', 'local-tts', 'local tts aborted');
 
+function abortError(signal: AbortSignal | undefined): ProviderError {
+  if (signal?.reason instanceof ProviderError) return signal.reason;
+  return ABORTED();
+}
+
 export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
   constructor(private readonly config: LocalTtsConfig) {}
 
@@ -213,11 +218,29 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
 
     try {
       await new Promise<void>((resolve, reject) => {
-        socket.once('open', () => resolve());
-        const onError = (error: Error): void => reject(new ProviderError('provider_unavailable', 'local-tts', `local tts connect failed: ${error.message}`, error));
+        if (signal?.aborted) {
+          try { socket.terminate(); } catch { /* 已关闭 */ }
+          reject(abortError(signal));
+          return;
+        }
+        const onOpen = (): void => { cleanup(); resolve(); };
+        const onError = (error: Error): void => {
+          cleanup();
+          reject(new ProviderError('provider_unavailable', 'local-tts', `local tts connect failed: ${error.message}`, error));
+        };
+        const onAbort = (): void => {
+          cleanup();
+          try { socket.terminate(); } catch { /* 已关闭 */ }
+          reject(abortError(signal));
+        };
+        const cleanup = (): void => {
+          socket.off('open', onOpen);
+          socket.off('error', onError);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        socket.once('open', onOpen);
         socket.once('error', onError);
-      }).catch((error: unknown) => {
-        throw error;
+        signal?.addEventListener('abort', onAbort, { once: true });
       });
       if (handshakeStatus !== null) throw this.handshakeError(handshakeStatus);
 
@@ -298,22 +321,24 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
   private async next(queue: ItemQueue<WsItem>, signal: AbortSignal | undefined, socket: WebSocket): Promise<WsItem> {
     if (signal?.aborted) {
       try { socket.close(); } catch { /* 已关闭 */ }
-      throw ABORTED();
+      throw abortError(signal);
     }
     const iterator = queue.iterate();
-    const race = Promise.race([
-      iterator.next(),
-      new Promise<never>((_, reject) => {
-        const onAbort = (): void => {
-          signal?.removeEventListener('abort', onAbort);
-          reject(ABORTED());
-        };
-        signal?.addEventListener('abort', onAbort, { once: true });
-      })
-    ]);
-    const result = await race;
-    if (result.done) throw new ProviderError('provider_unavailable', 'local-tts', 'local tts stream ended unexpectedly');
-    return result.value;
+    let onAbort: (() => void) | undefined;
+    try {
+      const result = await Promise.race([
+        iterator.next(),
+        new Promise<never>((_, reject) => {
+          if (!signal) return;
+          onAbort = (): void => reject(abortError(signal));
+          signal.addEventListener('abort', onAbort, { once: true });
+        })
+      ]);
+      if (result.done) throw new ProviderError('provider_unavailable', 'local-tts', 'local tts stream ended unexpectedly');
+      return result.value;
+    } finally {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   private async closeAndWait(socket: WebSocket, isClosed: () => boolean, sawCancelled: () => boolean, awaitCancel: boolean): Promise<void> {

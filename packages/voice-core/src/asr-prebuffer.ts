@@ -36,26 +36,43 @@ export class PrebufferedAsrSession implements AsrStream {
     private readonly readyTimeoutMs = 2500
   ) {}
 
-  /** 触发建连（幂等） */
+  /** 触发建连（幂等，受 readyTimeoutMs 限时保护——建连挂死不再无声无息变空文本） */
   connect(): Promise<void> {
     if (this.readyPromise) return this.readyPromise;
     this.readyPromise = (async () => {
+      let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
       try {
-        const session = await this.provider.createStream(this.options, {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new ProviderError('provider_timeout', 'asr', `asr connect not ready within ${this.readyTimeoutMs}ms`));
+          }, this.readyTimeoutMs);
+          timer.unref?.();
+        });
+        const createPromise = this.provider.createStream(this.options, {
           onResult: (update) => this.handlers.onResult?.(update),
           onError: (error) => {
             this.sessionError = this.sessionError ?? error;
             this.handlers.onError?.(error);
           }
         });
-        if (this.aborted) {
-          // 建连途中被 abort——迟到的 ASR 连接立即关闭并丢弃，否则它会保持打开
-          // 并继续回吐已取消回合的 partial
-          try {
-            session.abort();
-          } catch {
-            // 已关闭
+        // 建连超时后若迟到成功，必须立刻关闭，不留孤儿连接（未超时分支由下方主路径单次关闭）
+        void createPromise.then((lateSession) => {
+          if (timedOut) {
+            try { lateSession.abort(); } catch { /* 已关闭 */ }
           }
+        }, () => undefined);
+        const session = await Promise.race([createPromise, timeoutPromise]);
+        if (this.aborted) {
+          try { session.abort(); } catch { /* 已关闭 */ }
+          return;
+        }
+        if (this.overflowed) {
+          // 建连期间预缓冲已溢出：绝不带着中间空洞继续喂音频，立即关闭并显式报错
+          try { session.abort(); } catch { /* 已关闭 */ }
+          this.sessionError = new AsrPrebufferOverflowError('asr', this.fedBytesTotal);
+          this.handlers.onError?.(this.sessionError);
           return;
         }
         this.session = session;
@@ -63,6 +80,8 @@ export class PrebufferedAsrSession implements AsrStream {
         this.sessionError = error;
         this.handlers.onError?.(error);
         return;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
       this.flushPrebuffer();
     })();
@@ -71,6 +90,10 @@ export class PrebufferedAsrSession implements AsrStream {
 
   get isReady(): boolean {
     return this.session !== null;
+  }
+
+  get error(): unknown {
+    return this.sessionError;
   }
 
   get fedBytes(): number {
@@ -93,14 +116,16 @@ export class PrebufferedAsrSession implements AsrStream {
   feed(pcm: Buffer): void {
     if (this.aborted) return;
     this.fedBytesTotal += pcm.length;
+    if (this.sessionError || this.overflowed) return; // 建连失败/已溢出：绝不继续喂入带空洞的音频
     if (this.session) {
       this.session.feed(pcm);
       this.sentBytesTotal += pcm.length;
       return;
     }
-    if (this.sessionError || this.overflowed) return; // 建连失败/已溢出：等待 end() 报错
     if (this.pendingBytes + pcm.length > this.maxBufferBytes) {
       this.overflowed = true;
+      this.sessionError = new AsrPrebufferOverflowError('asr', this.fedBytesTotal);
+      this.handlers.onError?.(this.sessionError);
       return;
     }
     this.pending.push(pcm);

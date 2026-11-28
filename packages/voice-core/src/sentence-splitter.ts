@@ -83,17 +83,23 @@ export class SentenceSplitter {
 
   /** 返回第一个不在括号/标签内的句末符号及其长度（含其后的同类符号）；没有返回 null */
   private findTerminator(): { length: number } | null {
-    const stack: string[] = [];
+    let expectedCloser: string | null = null;
     for (let i = 0; i < this.buffer.length; i++) {
       const ch = this.buffer[i]!;
-      if (stack.length === 0 && TERMINATORS.has(ch)) {
+      if (expectedCloser === null && TERMINATORS.has(ch)) {
         let length = i + 1;
         // 连续同类终止符合并；省略号按单个字符合并
         while (length < this.buffer.length && this.buffer[length] === ch && ch !== '\n') length++;
         return { length };
       }
-      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
-      else if (stack.length === 0 && OPENERS.has(ch)) stack.push(CLOSERS[ch] ?? ch);
+      if (expectedCloser !== null && ch === expectedCloser) {
+        expectedCloser = null;
+      } else if (expectedCloser === null && OPENERS.has(ch)) {
+        const closer: string = CLOSERS[ch] ?? ch;
+        // 只有在合理标签/括号跨度内存在闭合符时才视为配对，避免孤立的 '*' 或 '(' 锁死整段切分
+        const closeAt = this.buffer.indexOf(closer, i + 1);
+        if (closeAt > i && closeAt - i <= this.maxChars) expectedCloser = closer;
+      }
     }
     return null;
   }
@@ -101,25 +107,37 @@ export class SentenceSplitter {
   /** 从 limit 附近向前找软停顿；找不到返回 -1 */
   private findSoftBreak(limit: number): number {
     const window = this.buffer.slice(0, limit);
-    const stack: string[] = [];
+    let expectedCloser: string | null = null;
     let cut = -1;
     for (let i = 0; i < window.length; i++) {
       const ch = window[i]!;
-      if (stack.length === 0 && SOFT_BREAKS.has(ch)) cut = i + 1;
-      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
-      else if (stack.length === 0 && OPENERS.has(ch)) stack.push(CLOSERS[ch] ?? ch);
+      if (expectedCloser === null && SOFT_BREAKS.has(ch)) cut = i + 1;
+      if (expectedCloser !== null && ch === expectedCloser) {
+        expectedCloser = null;
+      } else if (expectedCloser === null && OPENERS.has(ch)) {
+        const closer: string = CLOSERS[ch] ?? ch;
+        const closeAt = this.buffer.indexOf(closer, i + 1);
+        if (closeAt > i && closeAt - i <= this.maxChars) expectedCloser = closer;
+      }
     }
     return cut > limit / 3 ? cut : -1;
   }
 
-  /** 硬截：不在括号/标签内部截断；尽量落在 limit 之后第一个标签/括号闭合处 */
+  /** 硬截：不在有闭合的短括号/标签内部截断；绝不因超长未闭合括号无限越界 */
   private safeHardCut(limit: number): number {
-    const stack: string[] = [];
+    let expectedCloser: string | null = null;
+    const maxExtra = Math.min(32, Math.max(8, Math.floor(limit / 2)));
     for (let i = 0; i < this.buffer.length; i++) {
       const ch = this.buffer[i]!;
-      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
-      else if (stack.length === 0 && OPENERS.has(ch)) stack.push(CLOSERS[ch] ?? ch);
-      if (i + 1 >= limit && stack.length === 0) return i + 1;
+      if (expectedCloser !== null && ch === expectedCloser) {
+        expectedCloser = null;
+      } else if (expectedCloser === null && OPENERS.has(ch)) {
+        const closer: string = CLOSERS[ch] ?? ch;
+        const closeAt = this.buffer.indexOf(closer, i + 1);
+        if (closeAt > i && closeAt - i <= maxExtra) expectedCloser = closer;
+      }
+      if (i + 1 >= limit && expectedCloser === null) return i + 1;
+      if (i + 1 >= limit + maxExtra) return limit;
     }
     return limit;
   }

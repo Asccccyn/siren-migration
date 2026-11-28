@@ -69,11 +69,13 @@ export class ResponsePlan {
   /** 合成全部收口（已通知会话留档）：生成侧事实，与播放回执无关 */
   synthesisNotified = false;
   readonly segments: OutputSegment[] = [];
+  private nextContentSequence = 1;
 
   constructor(readonly responseId: string) {}
 
   addSegment(text: string, kind: 'filler' | 'content', script: { ttsScript: string; direction: string | null }): OutputSegment {
-    const segment = this.makeSegment(this.segments.length + 1, text, kind, script);
+    const sequence = kind === 'filler' ? 0 : this.nextContentSequence++;
+    const segment = this.makeSegment(sequence, text, kind, script);
     this.segments.push(segment);
     return segment;
   }
@@ -193,8 +195,9 @@ export class ResponsePlan {
     let unplayedFrom: number | null = null;
     for (const segment of this.segments) {
       if (segment.playback.state === 'drained') drained += 1;
-      else if (segment.playback.state === 'partial' && partial === null) partial = segment.sequence;
-      else if (unplayedFrom === null) unplayedFrom = segment.sequence;
+      else if ((segment.playback.state === 'partial' || (segment.playback.state === 'sent' && segment.playback.playedSamples > 0)) && partial === null) {
+        partial = segment.sequence;
+      } else if (unplayedFrom === null) unplayedFrom = segment.sequence;
     }
     return { total: this.segments.length, drained, partial, unplayedFrom };
   }

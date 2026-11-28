@@ -9,6 +9,8 @@ import type { CallEvent, EnvironmentObservation } from '@siren/contracts';
 import type { CallEventNotifier } from './call-events.ts';
 
 export class CallEventSource {
+  private currentVersion = 0;
+
   constructor(
     private readonly notifier: CallEventNotifier | null | undefined,
     private readonly callId: string,
@@ -17,11 +19,12 @@ export class CallEventSource {
 
   /** 媒体与必要会话真正就绪（不是"点击接听"的意图）；output_ready 如实反映她的输出端是否可用 */
   connected(outputReady: boolean): CallEvent | null {
+    this.currentVersion = Math.max(this.currentVersion, 1);
     return this.emit({
       type: 'connected',
       call_id: this.callId,
       at: new Date().toISOString(),
-      state_version: 1,
+      state_version: this.currentVersion,
       initiator: 'assistant',
       output_ready: outputReady
     });
@@ -30,11 +33,12 @@ export class CallEventSource {
   /** 通话结束（真实收口后）。只有建立过 WS 会话的通话会走到这里，所以 had_session 恒为 true */
   ended(reason: string): void {
     const initiator: CallEvent['initiator'] = reason === 'user_hangup' ? 'user' : reason === 'model_hangup' ? 'assistant' : 'server';
+    this.currentVersion = Math.max(this.currentVersion + 1, 2);
     this.emit({
       type: 'ended',
       call_id: this.callId,
       at: new Date().toISOString(),
-      state_version: 2,
+      state_version: this.currentVersion,
       initiator,
       reason,
       had_session: true
@@ -48,7 +52,7 @@ export class CallEventSource {
       type: 'environment_observation',
       call_id: this.callId,
       at: new Date().toISOString(),
-      state_version: 0,
+      state_version: Math.max(this.currentVersion, 1),
       initiator: 'server',
       observation
     });

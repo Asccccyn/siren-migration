@@ -27,9 +27,22 @@ export interface CallEventNotifierDeps {
   maxRetryMs?: number;
 }
 
+const TERMINAL_EVENT_TYPES = new Set<CallEvent['type']>(['ended', 'rejected', 'missed', 'cancelled_by_caller', 'dial_declined']);
+
+interface QueuedEvent {
+  event: CallEvent;
+  attempt: number;
+  readyAt: number;
+}
+
 export class CallEventNotifier {
   private readonly log: Logger;
-  private chain: Promise<void> = Promise.resolve();
+  private readonly pending: QueuedEvent[] = [];
+  private readonly pendingIds = new Set<string>();
+  private readonly terminalCalls = new Set<string>();
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private draining: Promise<void> | null = null;
+  private idleResolvers: Array<() => void> = [];
   private stopped = false;
 
   constructor(private readonly deps: CallEventNotifierDeps) {
@@ -40,7 +53,7 @@ export class CallEventNotifier {
     return this.deps.store !== null;
   }
 
-  /** 生成并持久化一个事件，然后异步投递 */
+  /** 生成并持久化一个事件，然后按终态优先异步投递 */
   emit(input: Omit<CallEvent, 'event_id'> & { event_id?: string }): CallEvent | null {
     const store = this.deps.store;
     if (!store) return null;
@@ -60,48 +73,150 @@ export class CallEventNotifier {
 
   stop(): void {
     this.stopped = true;
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    this.pending.length = 0;
+    this.pendingIds.clear();
+    this.resolveIdle();
   }
 
   settled(): Promise<void> {
-    return this.chain;
+    if (!this.draining && this.pending.length === 0 && this.timers.size === 0) return Promise.resolve();
+    return new Promise((resolve) => this.idleResolvers.push(resolve));
   }
 
   private enqueue(event: CallEvent): void {
-    this.chain = this.chain.then(() => this.deliver(event)).catch((error: unknown) => {
-      this.log.warn('call_event_delivery_failed', { ...errorFields(error), event_id: event.event_id });
-    });
+    if (this.stopped || !this.deps.post || this.pendingIds.has(event.event_id)) return;
+    const isTerminal = TERMINAL_EVENT_TYPES.has(event.type);
+    const callKey = event.call_id;
+    if (callKey !== null) {
+      if (isTerminal) {
+        this.terminalCalls.add(callKey);
+        // 终态优先：丢弃同 call_id 尚未送达的非终态排队事件（如迟到的 connected / environment_observation）
+        this.dropSupersededForCall(callKey);
+      } else if (this.terminalCalls.has(callKey)) {
+        // 该通话已进入终态：不再投递迟到的非终态事件
+        this.deps.store?.markDelivered(event.event_id, Date.now());
+        return;
+      }
+    }
+    this.pendingIds.add(event.event_id);
+    this.pending.push({ event, attempt: 1, readyAt: Date.now() });
+    this.pump();
   }
 
-  private async deliver(event: CallEvent): Promise<void> {
-    const post = this.deps.post;
+  private dropSupersededForCall(callId: string): void {
     const store = this.deps.store;
-    if (!post || !store) return;
-    const base = this.deps.retryBaseMs ?? 500;
-    const max = this.deps.maxRetryMs ?? 30000;
-    for (let attempt = 1; ; attempt++) {
-      if (this.stopped) return; // 进程关停：事件仍在库里，下次启动补投
-      let outcome: 'ok' | 'rejected' | 'unreachable';
-      try {
-        outcome = await post(event);
-      } catch (error) {
-        this.log.warn('call_event_delivery_failed', { ...errorFields(error), event_id: event.event_id, attempt });
-        outcome = 'unreachable';
+    for (let i = this.pending.length - 1; i >= 0; i--) {
+      const item = this.pending[i]!;
+      if (item.event.call_id === callId && !TERMINAL_EVENT_TYPES.has(item.event.type)) {
+        this.pending.splice(i, 1);
+        this.pendingIds.delete(item.event.event_id);
+        store?.markDelivered(item.event.event_id, Date.now());
       }
-      if (outcome === 'ok') {
-        store.markDelivered(event.event_id, Date.now());
-        return;
-      }
-      if (outcome === 'rejected') {
-        // 宿主明确拒绝（合同不符）：不能永远堵住队列。保留事件与日志，停止重投该事件。
-        this.log.error('call_event_rejected', { event_id: event.event_id, type: event.type });
-        store.markDelivered(event.event_id, Date.now());
-        return;
-      }
-      await delay(Math.min(max, base * 2 ** Math.min(attempt - 1, 6)));
     }
   }
-}
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  private isExpired(event: CallEvent, now: number): boolean {
+    if (event.type !== 'environment_observation') return false;
+    const expiresAt = event.observation?.expires_at;
+    if (!expiresAt) return false;
+    const parsed = Date.parse(expiresAt);
+    return Number.isFinite(parsed) && parsed <= now;
+  }
+
+  private pump(): void {
+    if (this.draining || this.stopped) return;
+    this.draining = (async () => {
+      try {
+        while (!this.stopped) {
+          const next = this.pickNextReady();
+          if (!next) return;
+          await this.deliverOnce(next);
+        }
+      } finally {
+        this.draining = null;
+        if (!this.stopped && this.hasReadyItem()) {
+          this.pump();
+        } else if (this.pending.length === 0 && this.timers.size === 0) {
+          this.resolveIdle();
+        }
+      }
+    })();
+  }
+
+  private pickNextReady(): QueuedEvent | null {
+    const now = Date.now();
+    let bestIdx = -1;
+    for (let i = 0; i < this.pending.length; i++) {
+      const item = this.pending[i]!;
+      if (item.readyAt > now) continue;
+      if (bestIdx < 0) {
+        bestIdx = i;
+        continue;
+      }
+      const best = this.pending[bestIdx]!;
+      const itemTerminal = TERMINAL_EVENT_TYPES.has(item.event.type);
+      const bestTerminal = TERMINAL_EVENT_TYPES.has(best.event.type);
+      if (itemTerminal && !bestTerminal) bestIdx = i;
+    }
+    if (bestIdx < 0) return null;
+    const [picked] = this.pending.splice(bestIdx, 1);
+    return picked ?? null;
+  }
+
+  private hasReadyItem(): boolean {
+    const now = Date.now();
+    return this.pending.some((item) => item.readyAt <= now);
+  }
+
+  private async deliverOnce(item: QueuedEvent): Promise<void> {
+    const post = this.deps.post;
+    const store = this.deps.store;
+    const { event } = item;
+    if (!post || !store) {
+      this.pendingIds.delete(event.event_id);
+      return;
+    }
+    const now = Date.now();
+    const superseded = event.call_id !== null && !TERMINAL_EVENT_TYPES.has(event.type) && this.terminalCalls.has(event.call_id);
+    if (superseded || this.isExpired(event, now)) {
+      this.pendingIds.delete(event.event_id);
+      store.markDelivered(event.event_id, now);
+      return;
+    }
+    let outcome: 'ok' | 'rejected' | 'unreachable';
+    try {
+      outcome = await post(event);
+    } catch (error) {
+      this.log.warn('call_event_delivery_failed', { ...errorFields(error), event_id: event.event_id, attempt: item.attempt });
+      outcome = 'unreachable';
+    }
+    if (this.stopped) {
+      this.pendingIds.delete(event.event_id);
+      return;
+    }
+    if (outcome === 'ok' || outcome === 'rejected') {
+      if (outcome === 'rejected') this.log.error('call_event_rejected', { event_id: event.event_id, type: event.type });
+      this.pendingIds.delete(event.event_id);
+      store.markDelivered(event.event_id, Date.now());
+      return;
+    }
+    // 不可达：非阻塞退避重排（绝不卡住其他通话或本通话后续 ended 事件的投递）
+    const base = this.deps.retryBaseMs ?? 500;
+    const max = this.deps.maxRetryMs ?? 30000;
+    const waitMs = Math.min(max, base * 2 ** Math.min(item.attempt - 1, 6));
+    const nextItem: QueuedEvent = { event, attempt: item.attempt + 1, readyAt: Date.now() + waitMs };
+    this.pending.push(nextItem);
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (!this.stopped) this.pump();
+    }, waitMs);
+    timer.unref?.();
+    this.timers.add(timer);
+  }
+
+  private resolveIdle(): void {
+    for (const resolve of this.idleResolvers.splice(0)) resolve();
+  }
 }

@@ -62,15 +62,22 @@ export class MediaReadiness {
 
   /**
    * media_ready：媒体与必要会话真正就绪，登记接通事实。
-   * 返回 false=采集尚未开始（客户端顺序错误，已回错误帧）。
+   * 返回：'invalid'=采集尚未开始；'confirmed'=首次接通；'updated'=后续输出端解锁更新（不重发 connected）。
    */
-  markReady(captureId: string, output: 'ready' | 'blocked', detail?: string): boolean {
+  markReady(captureId: string, output: 'ready' | 'blocked', detail?: string): 'invalid' | 'confirmed' | 'updated' {
     const { guard, events } = this.deps;
     if (!guard.hasCapture || guard.currentCaptureId !== captureId) {
       this.deps.sendJson({ t: 'error', code: 'capture_not_started', message: 'media_ready 之前必须先开始采集' });
-      return false;
+      return 'invalid';
     }
-    if (this.confirmed) return true;
+    if (this.confirmed) {
+      const nextReady = output === 'ready';
+      if (nextReady !== this.outputReady) {
+        this.outputReady = nextReady;
+        this.deps.log.info(nextReady ? 'output_unblocked' : 'output_blocked', { detail: detail ?? null });
+      }
+      return 'updated';
+    }
     this.confirmed = true;
     if (this.timer) {
       clearTimeout(this.timer);
@@ -80,7 +87,7 @@ export class MediaReadiness {
     if (!this.outputReady) this.deps.log.info('output_blocked', { detail: detail ?? null });
     const event = events.connected(this.outputReady);
     this.connectedEventId = event?.event_id ?? null;
-    return true;
+    return 'confirmed';
   }
 
   dispose(): void {

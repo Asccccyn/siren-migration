@@ -82,9 +82,9 @@ export class OutputEngine {
   constructor(private readonly deps: OutputEngineDeps) {
     this.log = deps.logger.child({ component: 'output-engine', call_id: deps.callId });
     this.style = resolveStyle(deps.profile);
-    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (segment) => {
-      // 片段已有播放终态：它的音频不再是"未播"，从未播水位里扣除
-      this.synth.noteConsumed(segmentAudioMs(segment));
+    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (_segment, remainingMs) => {
+      // 片段已有播放终态：把该片段剩余未播时长从未播水位里扣除（不与 progress 重复扣减）
+      this.synth.noteConsumed(remainingMs);
     }, (plan) => this.settlePlan(plan));
     this.synth = new SegmentSynthesizer({
       callId: deps.callId,
@@ -142,6 +142,16 @@ export class OutputEngine {
     return this.synth.replyFrames;
   }
 
+  /** 释放已留档回复的临时 PCM 帧缓冲 */
+  evictReplyFrames(plan: ResponsePlan): void {
+    this.synth.evictReplyFrames(plan.segments.map((segment) => segment.segmentId));
+  }
+
+  /** 客户端播放状态变化（暂停时冻结服务端看门狗，恢复时重新计时） */
+  onPlaybackState(state: 'playing' | 'paused' | 'idle'): void {
+    this.receipts.setPaused(state === 'paused');
+  }
+
   /** 最近一条仍有未播内容的回复（明确舍弃的默认目标） */
   interruptedTarget(): ResponsePlan | null {
     return this.queue.interruptedTarget();
@@ -154,7 +164,9 @@ export class OutputEngine {
       const discarded = plan.termination === 'discarded';
       const summary = plan.unheardSummary();
       if (!discarded && summary.drained === summary.total && summary.unplayedFrom === null && summary.partial === null) continue;
-      const partialSegment = plan.segments.find((segment) => segment.playback.state === 'partial');
+      const partialSegment = plan.segments.find(
+        (segment) => segment.playback.state === 'partial' || (segment.playback.state === 'sent' && segment.playback.playedSamples > 0)
+      );
       out.push({
         responseId: plan.responseId,
         segmentsTotal: summary.total,
@@ -276,27 +288,28 @@ export class OutputEngine {
   }
 
   private async addContentSegment(plan: ResponsePlan, turnId: string, text: string, metrics: LatencyTracker): Promise<void> {
-    // 有界：待合成片段积压到上限时才暂停读流（正常回复远达不到，这是资源边界不是播放背压）
-    while (this.active && plan.segments.filter((segment) => segment.state === 'pending' || segment.state === 'synthesizing').length >= this.deps.realtime.segments.maxPending) {
-      await this.synth.waitForBudget();
+    const limit = Math.max(1, this.deps.realtime.output.segmentMaxInputChars);
+    // 超出单段最大输入字符上限时安全拆分（不静默丢弃正文）
+    const pieces = text.length > limit ? splitOverlongSegment(text, limit) : [text];
+    for (const piece of pieces) {
+      // 有界：待合成片段积压到上限时才暂停读流（正常回复远达不到，这是资源边界不是播放背压）
+      while (this.active && plan.state !== 'terminal' && plan.segments.filter((segment) => segment.state === 'pending' || segment.state === 'synthesizing').length >= this.deps.realtime.segments.maxPending) {
+        await this.synth.waitForBudget();
+      }
+      if (!this.active || plan.state === 'terminal') return;
+      const script = normalizeTtsScript(piece);
+      if (script.ttsScript.length === 0) {
+        // 整段都是动作/控制标签：不朗读，不进合成
+        this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: piece.length });
+        continue;
+      }
+      plan.addSegment(piece, 'content', { ttsScript: script.ttsScript, direction: script.direction });
+      if (script.unknownTags.length > 0) {
+        this.log.info('tts_tags_unsupported', { response_id: plan.responseId, tags: script.unknownTags.length });
+      }
+      metrics.mark('first_sentence_ready');
+      this.synth.requestPump();
     }
-    if (!this.active || plan.state === 'terminal') return;
-    if (text.length > this.deps.realtime.output.segmentMaxInputChars) {
-      this.log.warn('segment_too_long_skipped', { response_id: plan.responseId, len: text.length, limit: this.deps.realtime.output.segmentMaxInputChars });
-      return;
-    }
-    const script = normalizeTtsScript(text);
-    if (script.ttsScript.length === 0) {
-      // 整段都是动作/控制标签：不朗读，不进合成
-      this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: text.length });
-      return;
-    }
-    plan.addSegment(text, 'content', { ttsScript: script.ttsScript, direction: script.direction });
-    if (script.unknownTags.length > 0) {
-      this.log.info('tts_tags_unsupported', { response_id: plan.responseId, tags: script.unknownTags.length });
-    }
-    metrics.mark('first_sentence_ready');
-    this.synth.requestPump();
   }
 
   // -------------------------------------------------------------------------
@@ -327,6 +340,7 @@ export class OutputEngine {
       if (segment.sentSamples > 0 && segment.playback.state === 'cancelled') this.synth.noteConsumed(segmentAudioMs(segment));
     }
     this.fillerGate.cancel(responseId);
+    this.synth.wakeBudget();
     plan.endAnnounced = true;
     this.deps.port.sendJson({ t: 'output_discarded', response_id: responseId, reason });
     this.deps.port.sendJson({
@@ -336,7 +350,10 @@ export class OutputEngine {
       unplayed_segments: plan.segments.filter((segment) => segment.playback.state !== 'drained').length
     });
     this.log.info('output_discarded', { response_id: responseId, reason, segments: plan.segments.length });
+    this.notifySynthesized(plan);
     this.deps.port.onQueueMaybeEmpty();
+    this.deps.port.onResponseSettled?.(plan);
+    this.metrics.delete(responseId);
     return plan;
   }
 
@@ -396,6 +413,26 @@ export class OutputEngine {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function splitOverlongSegment(text: string, limit: number): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest.length > limit) {
+    let cut = limit;
+    const window = rest.slice(0, limit);
+    for (let i = window.length - 1; i >= Math.floor(limit / 3); i--) {
+      if ('。！？；，、：,.!?;: \n'.includes(window[i]!)) {
+        cut = i + 1;
+        break;
+      }
+    }
+    const piece = rest.slice(0, cut).trim();
+    if (piece) out.push(piece);
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
 }
 
 export { isTerminalPlayback } from './output-plan.ts';

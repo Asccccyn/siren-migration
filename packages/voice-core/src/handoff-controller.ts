@@ -76,9 +76,10 @@ export function detectExplicitWait(text: string): boolean {
   if (!WAIT_RE.test(clause)) return false;
   if (THIRD_PERSON_LEAD.test(clause)) return false;
   const before = trimmed.slice(0, trimmed.lastIndexOf(clause));
-  const opens = (before.match(/[“「『"‘']/g) ?? []).length;
-  const closes = (before.match(/[”」』"’]/g) ?? []).length;
-  if (opens > closes) return false; // 等待意图在引号里=转述
+  const opens = (before.match(/[“「『‘]/g) ?? []).length;
+  const closes = (before.match(/[”」』’]/g) ?? []).length;
+  const asciiQuotes = (before.match(/"/g) ?? []).length;
+  if (opens > closes || asciiQuotes % 2 === 1) return false; // 等待意图在引号里=转述
   return true;
 }
 

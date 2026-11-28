@@ -22,6 +22,9 @@ const synthesizeBodySchema = z.object({
   tts_script: z.string().max(8000).optional(),
   voice_profile: z.string().min(1).max(64).optional(),
   emotion: z.enum(SIREN_EMOTIONS).optional(),
+  /** 可选语气/表达方向（也兼容 direction 字段名） */
+  expression: z.string().min(1).max(200).optional(),
+  direction: z.string().min(1).max(200).optional(),
   speed: z.number().min(0.5).max(2.0).optional(),
   format: z.enum(['mp3', 'wav', 'pcm']).optional(),
   language: z.string().min(2).max(16).optional(),
@@ -164,6 +167,7 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
         ttsScript: parsed.data.tts_script,
         voiceProfileId: parsed.data.voice_profile,
         emotion: parsed.data.emotion,
+        expression: parsed.data.expression ?? parsed.data.direction,
         speed: parsed.data.speed,
         format: parsed.data.format ?? 'mp3' as const,
         language: parsed.data.language
