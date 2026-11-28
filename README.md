@@ -1,4 +1,6 @@
-# Siren v1.1.1（1012 根因返修 + 可语音打断实现）
+# Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
+
+- 2026-11-27（**本地验证，未部署，需与 estómago / oído 同批配套切服**，代码 `265b43e`，叠加 `ce024d0`–`b041670`，版本 1.2.0）：完成语音升级 P0–P8 全部收口。补齐本地 TTS 声音设计/持久化/清空缓存重建/试音 REST 接口（`/v1/voice-profiles/{design,rebuild,preview}`，全走单槽 `TtsScheduler`，零跨 provider 回退）与正常结束 3s 冗余等待修复；补齐腾讯云实时 ASR 首帧修复与协议/签名/分包单测；补齐 `EnvironmentObserver` 真取消/播放污染修复与 `OidoEnvironmentAnalyzer`（S→O 适配）；在 M6 24 GiB 共存现役服务条件下完成真实 Breeze TTS 2 MLX 实测（冷启动 ~90s、RSS 1.46 GiB、热态 TTFB 242–325ms、RTF 0.874–0.902、取消释放 313ms）；更新 `.env.example`、`docs/REALTIME_PROTOCOL.md`（v3）、`docs/PROVIDERS.md` 与完整交付台账 `docs/VOICE_UPGRADE_20261127/02_DELIVERY_LEDGER.md`。验证：`tsc --noEmit` 0 错误、`pnpm build` 通过、`VOLC_REAL_INTEGRATION=0 vitest` 393 通过 / 2 跳过（65 文件）。未切生产；真实腾讯云凭据、真机麦克风/外放回声、用户音色审美拍板与环境语义分类器未实测。
 
 - 2026-11-27（**本地验证，未部署，WIP——配套完成前不得单独切生产**，代码 `ce024d0`，版本 1.2.0）：语音升级 Siren 侧，WS 协议升 v3（v2 客户端以 4008 拒绝）。持续采集 + 起声前音频按位置补发；唯一交棒控制器（耐心退化规则，`handoff_degraded` 如实下发）；输出计划（回复→片段/attempt，模型流读取与播放解耦，PCM 水位准入，片段级失败与重试，明确舍弃）；统一 TTS 调度器（本地 provider 单推理槽——**目前只接了通话片段，语音条与试音未接**）；通话事件至少一次投递宿主、主动发言门禁、用户挂断硬终结 `POST /v1/calls/:id/hangup`；新增 `local` / `tencent` provider 与迁移 007；退役自带实时通话演示页。**estómago 前端仍是 v2 客户端、宿主侧 call-events 未实现，现在部署会让通话全部被拒。** 验证：tsc 0 错误、vitest 371 通过 / 2 跳过、`pnpm build` 通过；真实火山/腾讯/本地 TTS 与设备均未实测。数据库升级到 v7。读码完成表与交接单见 `docs/VOICE_UPGRADE_20261127/`；**已提交代码的已知缺口列在交接单 §4.0（水位估算、调度器接线、开场话轮不落库等），接手先看。**下文“当前客户端已实现直接开口打断”等段落描述的是线上 v2 行为，v3 下已改为“只暂停不取消”。
 
