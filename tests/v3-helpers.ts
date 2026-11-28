@@ -178,6 +178,7 @@ export interface SetupOptions {
   withEvents?: boolean;
   scheduler?: ReturnType<typeof singleSlotScheduler>;
   cancelOpportunity?: (opportunityId: string) => Promise<boolean>;
+  speakerVerifier?: import('@siren/voice-core').SpeakerVerifier;
   hotwords?: string[];
   fillers?: FillerManager;
   bufferedAmount?: () => number;
@@ -237,6 +238,7 @@ export function setup(options: SetupOptions = {}): TestRig {
     events,
     ...(options.scheduler ? { scheduler: options.scheduler } : {}),
     ...(options.cancelOpportunity ? { cancelOpportunity: options.cancelOpportunity } : {}),
+    ...(options.speakerVerifier ? { speakerVerifier: options.speakerVerifier } : {}),
     ...(options.hotwords ? { hotwords: options.hotwords } : {}),
     ...(options.fillers ? { fillers: options.fillers } : {}),
     ...(options.bufferedAmount ? { bufferedAmount: options.bufferedAmount } : {}),

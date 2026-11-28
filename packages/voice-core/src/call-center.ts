@@ -16,6 +16,7 @@ import { CallTokenStore, type VerifiedCallToken } from './call-token.ts';
 import type { CallEventNotifier } from './call-events.ts';
 import type { SirenConfig } from './config.ts';
 import { EnvironmentObserver, type EnvironmentAnalyzer } from './environment-observer.ts';
+import type { SpeakerVerifier } from './oido-speaker-verifier.ts';
 import { HandoffController, RulesEndpointJudge, TimingOnlyEndpointJudge } from './handoff-controller.ts';
 import type { FillerManager } from './filler-manager.ts';
 import { CascadeRealtimeProvider } from './realtime-provider.ts';
@@ -41,6 +42,8 @@ export interface CallCenterDeps {
   cancelOpportunity?: (opportunityId: string) => Promise<boolean>;
   /** 环境观察的 O 分析入口（未启用/未配置 O 时为空） */
   environmentAnalyzer?: EnvironmentAnalyzer | null;
+  /** 裁定 1：本地声纹核验入口（未启用/未配置 O 时为空） */
+  speakerVerifier?: SpeakerVerifier | null;
   /** 协议②（2026-10-24）：用户原声资产化（透传 CallSession） */
   userAudio?: {
     assetsRepo: import('@siren/storage').VoiceAssetsRepository;
@@ -219,6 +222,7 @@ export class CallCenter {
             })
           }
         : {}),
+      ...(this.deps.speakerVerifier ? { speakerVerifier: this.deps.speakerVerifier } : {}),
       ...(this.deps.cancelOpportunity ? { cancelOpportunity: this.deps.cancelOpportunity } : {}),
       userAudio: this.deps.userAudio,
       send: params.send,

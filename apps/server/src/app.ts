@@ -29,6 +29,7 @@ import {
   VoiceService,
   buildProviders,
   createOidoEnvironmentAnalyzer,
+  createOidoSpeakerVerifier,
   type ProviderBundle,
   type SirenConfig,
   loadConfig
@@ -183,6 +184,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
       })
     : undefined;
 
+  const speakerVerifier = config.oido.speakerVerifyEnabled && config.oido.baseUrl && config.oido.token
+    ? createOidoSpeakerVerifier({
+        baseUrl: config.oido.baseUrl,
+        token: config.oido.token,
+        threshold: config.oido.speakerVerifyThreshold,
+        waitMs: config.oido.speakerVerifyWaitMs
+      })
+    : undefined;
+
   const callCenter = new CallCenter({
     config,
     logger,
@@ -196,6 +206,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     turnsRepo,
     eventNotifier: callEvents,
     environmentAnalyzer,
+    speakerVerifier,
     // 宿主的机会取消入口：用户先开口时取消尚未执行的开场/主动发言机会
     cancelOpportunity: hostBaseUrl
       ? async (opportunityId: string): Promise<boolean> => {

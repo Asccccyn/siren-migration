@@ -11,6 +11,7 @@ import {
   SentenceSplitter,
   TtsRunTimeoutError,
   TtsScheduler,
+  createOidoSpeakerVerifier,
   detectExplicitWait
 } from '@siren/voice-core';
 import { MultiAsr, RecordingAsr, ScriptedTts, destroyRigSessions, framesOf, say, setup, tick, until } from './v3-helpers.ts';
@@ -281,5 +282,35 @@ describe('Siren P1 架构缺口回归', () => {
     // detectExplicitWait 英文撇号与双引号修正
     expect(detectExplicitWait("I'm fine，等一下，我想想")).toBe(true);
     expect(detectExplicitWait('他说"等一下，我想想"')).toBe(false);
+  });
+
+  it('裁定 1：旁人声经本地声纹核验后不送模型，作废回合恢复播放，并转报 nearby_speech 背景音事件', async () => {
+    const verifier = createOidoSpeakerVerifier({
+      baseUrl: 'http://127.0.0.1:8791',
+      token: 'siren-tok',
+      fetchImpl: async () => new Response(JSON.stringify({ status: 'bystander', matched: false, score: 0.18, threshold: 0.42 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    });
+    const { client, core, h, posted } = setup({ speakerVerifier: verifier });
+    await client.connect();
+    client.startInput('in_bystander');
+    await client.speak();
+    await client.feed(1300);
+    await until(() => framesOf(h, 'input_state').some((f) => f.state === 'cancelled' && f.reason === 'bystander_speech'), 4000, 'bystander cancelled');
+    expect(framesOf(h, 'input_committed')).toHaveLength(0);
+    expect(core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
+    await until(() => posted.some((ev) => ev.type === 'environment_observation'), 4000, 'nearby_speech emitted');
+    const envEv = posted.find((ev) => ev.type === 'environment_observation')!;
+    expect(envEv.observation?.events.some((e) => e.class === 'nearby_speech')).toBe(true);
+
+    // fail-open 验证：oído 不可达时返回 unknown，不误拦用户正常说话
+    const failOpen = createOidoSpeakerVerifier({
+      baseUrl: 'http://127.0.0.1:1',
+      token: 'siren-tok',
+      fetchImpl: async () => { throw new Error('ECONNREFUSED'); }
+    });
+    expect(await failOpen([Buffer.alloc(3200)], 16000)).toEqual({ status: 'unknown' });
   });
 });

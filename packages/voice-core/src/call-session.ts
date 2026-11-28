@@ -38,6 +38,7 @@ import { CaptureGuard } from './capture-guard.ts';
 import { EnvironmentObserver } from './environment-observer.ts';
 import type { HandoffController } from './handoff-controller.ts';
 import { InputCoordinator } from './input-coordinator.ts';
+import type { SpeakerVerifier } from './oido-speaker-verifier.ts';
 import { MediaReadiness } from './media-readiness.ts';
 import { OutputEngine } from './output-engine.ts';
 import type { ResponsePlan } from './output-plan.ts';
@@ -62,6 +63,8 @@ export interface CallSessionDeps {
   sessionsRepo?: CallSessionsRepository;
   events?: CallEventNotifier | null;
   environment?: EnvironmentObserver | null;
+  /** 裁定 1：可选本地声纹核验（经 oído 区分本人发言与旁边人声） */
+  speakerVerifier?: SpeakerVerifier | null;
   /** 请求宿主取消一次尚未执行的机会话轮；返回 true=已取消 */
   cancelOpportunity?: (opportunityId: string) => Promise<boolean>;
   userAudio?: CallUserAudioDeps;
@@ -234,7 +237,26 @@ export class CallSession {
       onUserCommitted: () => {
         this.proactive.noteUserActivity();
         this.updateProactive();
-      }
+      },
+      ...(deps.speakerVerifier
+        ? {
+            verifySpeaker: deps.speakerVerifier,
+            onBystanderSpeech: () => {
+              const nowIso = new Date().toISOString();
+              const ttlS = deps.config.realtime.environment.ttlS;
+              this.eventSource.environment({
+                observation_id: `env_bystander_${Date.now().toString(36)}`,
+                analysis_id: 'oido-speaker-verify',
+                version: Date.now(),
+                window: { from: nowIso, to: nowIso },
+                events: [{ class: 'nearby_speech', at: nowIso, duration: 'short', uncertainty: 'medium' }],
+                coverage: { analyzed_s: 1, gaps: [] },
+                possibly_contaminated: false,
+                expires_at: new Date(Date.now() + ttlS * 1000).toISOString()
+              });
+            }
+          }
+        : {})
     });
   }
 

@@ -153,12 +153,16 @@ export interface SirenConfig {
     /** 通话内主动发言：合格空闲多久开放一次机会（ms） */
     proactiveIdleMs: number;
   };
-  /** oído 环境观察服务（可选：同时配置 baseUrl、token 且 ENVIRONMENT_ENABLED=true 才启用） */
+  /** oído 环境观察与本地声纹核验服务（可选） */
   oido: {
     baseUrl: string;
     token: string;
     principal: string;
     waitMs: number;
+    /** 裁定 1：开启后回合提交前经 oído 本地声纹区分本人 vs 旁边人声（未注册声纹时自动 fail-open） */
+    speakerVerifyEnabled: boolean;
+    speakerVerifyThreshold: number;
+    speakerVerifyWaitMs: number;
   };
   ws: {
     heartbeatIntervalMs: number;
@@ -388,7 +392,10 @@ function resolveRealtimeTunables(env: EnvSource) {
       baseUrl: (env.OIDO_BASE_URL ?? '').trim(),
       token: (env.OIDO_SIREN_AUTH_TOKEN ?? '').trim(),
       principal: (env.OIDO_PRINCIPAL ?? 'siren').trim() || 'siren',
-      waitMs: num(env, 'OIDO_ENV_WAIT_MS', 4000)
+      waitMs: num(env, 'OIDO_ENV_WAIT_MS', 4000),
+      speakerVerifyEnabled: bool(env, 'OIDO_SPEAKER_VERIFY_ENABLED', false),
+      speakerVerifyThreshold: num(env, 'OIDO_SPEAKER_VERIFY_THRESHOLD', 0.42),
+      speakerVerifyWaitMs: num(env, 'OIDO_SPEAKER_VERIFY_WAIT_MS', 800)
     },
     ws: {
       heartbeatIntervalMs: 30000,

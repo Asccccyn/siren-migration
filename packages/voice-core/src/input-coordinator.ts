@@ -18,6 +18,7 @@ import { InputTurn, type InputOutcome, type InputTurnParams } from './input-turn
 import { detectOutputIntent } from './output-intent.ts';
 import type { ResponsePlan } from './output-plan.ts';
 import type { TurnOutcome, TurnRecord } from './call-recorder.ts';
+import type { SpeakerVerifier, SpeakerVerifyResult } from './oido-speaker-verifier.ts';
 
 export interface InputCoordinatorHost {
   callId: string;
@@ -42,6 +43,9 @@ export interface InputCoordinatorHost {
   onSpeechStarted(): void;
   /** 一个用户回合被提交：重新开放主动发言机会并重算门禁 */
   onUserCommitted(): void;
+  /** 裁定 1：可选本地声纹核验；判定为旁人声时不作为用户发言派发模型，转记为背景音 */
+  verifySpeaker?: SpeakerVerifier;
+  onBystanderSpeech?: (verdict: SpeakerVerifyResult) => void;
 }
 
 export class InputCoordinator {
@@ -173,6 +177,22 @@ export class InputCoordinator {
     record.pcm = outcome.pcm;
     const { ledger, output } = this.host;
     if (outcome.kind === 'committed') {
+      // 裁定 1：若接入本地声纹核验且明确判定为旁人说话，不作为用户发言送模型，
+      // 改为取消本回合（前端恢复旧播放）并上报一条“旁边有人在说话”的背景环境观察
+      if (this.host.verifySpeaker && outcome.pcm.length > 0) {
+        const verdict = await this.host.verifySpeaker(outcome.pcm, this.host.voice.inputSampleRate).catch(
+          (): SpeakerVerifyResult => ({ status: 'unknown' })
+        );
+        if (this.host.isEnded()) return;
+        if (verdict.status === 'bystander') {
+          this.host.sendJson({ t: 'input_state', input_id: outcome.inputId, state: 'cancelled', reason: 'bystander_speech' });
+          ledger.write(record, 'asr_empty');
+          this.host.onBystanderSpeech?.(verdict);
+          this.log.info('bystander_speech_filtered', { input_id: outcome.inputId, score: verdict.score ?? null });
+          this.host.onStateChanged();
+          return;
+        }
+      }
       record.turnId = outcome.turnId;
       record.userText = outcome.text;
       record.transcriptAdopted = true;

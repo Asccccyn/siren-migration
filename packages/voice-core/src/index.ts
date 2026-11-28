@@ -47,6 +47,8 @@ export { EnvironmentObserver } from './environment-observer.ts';
 export type { EnvironmentAnalysisEvent, EnvironmentAnalysisResult, EnvironmentAnalyzer, EnvironmentWindowMeta, EnvironmentObserverDeps } from './environment-observer.ts';
 export { createOidoEnvironmentAnalyzer } from './oido-environment-adapter.ts';
 export type { OidoEnvironmentAdapterConfig } from './oido-environment-adapter.ts';
+export { createOidoSpeakerVerifier } from './oido-speaker-verifier.ts';
+export type { OidoSpeakerVerifierConfig, SpeakerVerifier, SpeakerVerifyResult } from './oido-speaker-verifier.ts';
 export { buildObjectKey, sanitizeKeyPart, contentTypeFor, normalizeContainer, buildAssetMeta, metaObjectKey } from './asset-keys.ts';
 export type { AssetMetaInput } from './asset-keys.ts';
 export { VoiceService, OperationFingerprintConflictError } from './voice-service.ts';

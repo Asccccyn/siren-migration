@@ -212,6 +212,7 @@ export interface SessionHarnessDeps {
   scheduler?: TtsScheduler;
   handoff?: HandoffController;
   environment?: EnvironmentObserver | null;
+  speakerVerifier?: import('@siren/voice-core').CallSessionDeps['speakerVerifier'];
   cancelOpportunity?: (opportunityId: string) => Promise<boolean>;
   hotwords?: string[];
 }
@@ -243,6 +244,7 @@ export function buildSessionHarness(deps: SessionHarnessDeps = {}): SessionHarne
     sessionsRepo,
     events: deps.events ?? null,
     environment: deps.environment ?? null,
+    ...(deps.speakerVerifier ? { speakerVerifier: deps.speakerVerifier } : {}),
     ...(deps.cancelOpportunity ? { cancelOpportunity: deps.cancelOpportunity } : {}),
     userAudio: deps.userAudio,
     send: (data, binary) => {
