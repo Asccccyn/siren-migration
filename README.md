@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-28（**本地验证，未部署，需与 estómago `8c20387b` / oído `c40e3dc` 同批配套切服**，代码 `9617a5d`，版本 1.2.0）：完成 2026-11-28 独立三仓联合复审全部 S 侧缺陷（D01–D10、D12、D14、D16、D18）定向修复——`HandoffController`/`InputTurn` 将语义未完与明确等待前置到标点之前（“因为……”/“我觉得……”/“我想说的是：”不抢发）并在 ASR `final` 后二次复核；协议新增 `server_floor_control` 与 `floor(pause|resume)` 帧，将候选起声、早段声纹核验、正式停播与最终提交解耦，开启本人门禁时 `bystander` 与 `unknown`（含 `no_enrollment`/`too_short`/超时）均禁止提交，且 `verifying` 期间回合保持开放可无缝撤验续说；`HttpCoreBridge.cancel` 经 `POST /v1/chat/stream/cancel` 将用户硬挂断贯穿至宿主在途模型；`CallOutputQueue` 施加严格 FIFO 栅栏（杜绝 `A1→B1→A2` 串序）、`interruptedTarget` 正序锁定队头旧回复 A、`DISCARD_RE` 移除“停一下”临时暂停、未封口流丢弃时立即停播并等流收口后完整落库；模型流读取器改为同步暂存与水位解耦；`ResponsePlan.settle` 如实核算片段播放失败并在结算后释放完整计划与实时指标对象；本地 TTS 异常关闭前先吐出已攒完整帧、`designVoice` 严校 `completeness==='complete'`、长语音条分段并共享单槽调度器；删除伪造 `onBystanderSpeech` 观察，环境观察带 `scope_key` 与临时留存并在中止/挂断时调 oído `/v1/analyses:cancel-by-key` 清理；`media_ready(blocked)` 延迟开场话轮直至输出就绪；`scripts/ws-smoke.mjs` 与 `docs/REALTIME_PROTOCOL.md` 升级至 v3 并标注 README 历史 v2 段落。验证：`tsc --noEmit` 0 错误、`pnpm build` 通过、`VOLC_REAL_INTEGRATION=0 vitest` **410 通过 / 2 跳过（66 文件）**；未切生产，真机降噪/回声、真人声纹标定与 Breeze 持续通话性能余量待后续验证。
+
 - 2026-11-27（**本地验证，未部署，需与 estómago / oído 同批配套切服**，代码 `4560504`，叠加 `ce024d0`–`e3d0b4e`，版本 1.2.0）：落实裁定 1——新增 `OidoSpeakerVerifier`（`OIDO_SPEAKER_VERIFY_ENABLED`，默认 `false`，`OIDO_SPEAKER_VERIFY_THRESHOLD=0.42`，`OIDO_SPEAKER_VERIFY_WAIT_MS=800`）。开启并已在 oído 本地登记 `owner` 声纹后，通话上行回合在提交主模型前经 oído `/v1/speakers/verify` 核验；确认为旁人声音（`bystander`）时不送入主模型，直接取消该轮（`reason=bystander_speech`）、恢复被暂停的播放，并发出 `environment_observation(nearby_speech)`（“旁边有人在说话”）；oído 不可达/超时/未建声纹/过短均 fail-open 不误拦。验证：`tsc --noEmit` 0 错误、`pnpm build` 通过、`VOLC_REAL_INTEGRATION=0 vitest` **404 通过 / 2 跳过（66 文件）**；未切生产。
 
 - 2026-11-27（**本地验证，未部署，需与 estómago / oído 同批配套切服**，代码 `e3d0b4e`，叠加 `ce024d0`–`265b43e`，版本 1.2.0）：完成 GLM 代码架构深审并补齐 10 项 P0/P1 架构缺口——`PlaybackReceipts` 接通暂停冻结/按队列剩余时长起算与 `completeness==='complete'` 校验（截断绝不冒充 `drained`）；`InputTurn` 修复 110s `streamHardMaxMs` 连续讲话硬换流续开、建连超时 `asr_timeout`、预缓冲溢出零空洞与短词 `end()` 收齐；`OutputEngine.discardResponse` 立即落库结算与唤醒预算；落实 `segmentMaxAudioMs` 硬限、超长段安全拆分、`SentenceSplitter` 孤立开符号保护；`CallEventNotifier` 终态优先非阻塞重排并自动弃用过期环境观察；静音拦截残帧/不强交 `explicit_wait`、`capture_id` 切换隔离、`media_ready` 解锁升级；`archiveReply` 零帧失败段不冒充 `complete` 且留档后释放临时帧；`TtsScheduler` 保留 `provider_timeout`；修复 `VoiceDesignService` 对象键参数序与混配装配、`/v1/voice-profiles/*` 断连取消、`/v1/voice/synthesize` `expression` 透传及 Tencent `hotwordId`。验证：`tsc --noEmit` 0 错误、`pnpm build` 通过、`VOLC_REAL_INTEGRATION=0 vitest` **403 通过 / 2 跳过（66 文件）**；未切生产。
@@ -17,7 +19,9 @@
 > Siren 是耳朵和嘴巴，不是第二个大脑。
 > ASR / TTS / 异步语音 / 实时通话 / MCP；Core继续拥有人格、记忆与聊天历史。
 
-当前客户端已实现**直接开口打断**：协商成功后，AI思考/播放期间确认近端语音，先在本地作废旧输出并停播，再取消旧轮、接纳新输入。手动徽章和PTT保留。服务端不支持新能力时明确显示“仅支持手动打断”。
+> 以下 v2 段落（含“直接开口打断”与 `protocol=2`）仅对应**现役已部署 1.1.1** 的历史行为；当前候选分支已升级至 **v3（`WS_PROTOCOL_VERSION = 3`、`server_floor_control`、只暂停不取消）**，详见 [实时协议 v3](docs/REALTIME_PROTOCOL.md)。
+
+现役 1.1.1（v2）历史行为说明：协商成功后，AI思考/播放期间确认近端语音，先在本地作废旧输出并停播，再取消旧轮、接纳新输入。手动徽章和PTT保留。服务端不支持新能力时明确显示“仅支持手动打断”。
 
 **能力口径**：本地逻辑、合成回声、假Provider及回环协议已验证；iPhone外放、真实供应商的后继轮识别和真实Core中断语义本批未执行。实现代码不等于已经达到GPT语音的设备体验。详见 [交接记录](docs/HANDOFF_1012.md)。
 
@@ -75,7 +79,7 @@ pnpm dev
 | `VOLC_REAL_INTEGRATION=0 pnpm test` | 本地测试；真实供应商两例默认跳过，2026-10-12记录为352通过/2跳过，总354例、54文件；实机例不计通过 |
 | `node scripts/audit-coupling.mjs` | AST依赖/循环/分层/长度；超长仍如实报错，不为绿灯改阈值 |
 | `pnpm fillers -- --mock` | 明确生成mock filler；真实生成另行批准 |
-| `node scripts/ws-smoke.mjs` | 会调用目标运行中服务；执行前确认批准与配额 |
+| `node scripts/ws-smoke.mjs` | v3 协议联测脚本（会调用目标运行中服务；执行前确认批准与配额） |
 | `pnpm cleanup:tmp` | 清理临时文件；生产执行需明确目标 |
 
 本地无真实凭据时使用Mock，不能据此声称实机ASR/TTS或音色已验收。
@@ -99,9 +103,9 @@ response: {"type":"delta","text":"..."}逐行，最后{"type":"done"}
 
 done是逻辑终态，Siren随后关闭响应体/释放reader；取消信号贯穿Core HTTP、流式和批量TTS。下一次Core请求可附`interrupted_turn`，含旧轮关联和`playback.basis=client_reported|unknown`，不是精确已听文本；对端是否消费这个可选字段尚未真实验证。
 
-## 自然语音打断与边界
+## 历史 v2（现役 1.1.1）自然语音打断与边界（候选分支已由 v3 取代）
 
-- WS保持protocol=2，以`voice_interrupt`协商扩展；详见[实时协议](docs/REALTIME_PROTOCOL.md)。
+- 现役 1.1.1 的 WS 保持 protocol=2（候选分支已升至 protocol=3 并以 4008 拒绝 v2）；最新 v3 协议详见 [实时协议](docs/REALTIME_PROTOCOL.md)。
 - 新输入先等待`input_started`，PCM在本地有界缓冲；ACK只表示服务端接纳/prebuffer已装配，不表示供应商模型已识别。
 - old input_id的迟到首PCM、字幕、状态和取消不会覆盖新轮。旧上游清理不挡住新输入。
 - VAD确认窗决定何时触发；minSpeech判断结束后的有效短句，二者不再强绑。候选pre-roll随合法确认窗增长，保留首块。
