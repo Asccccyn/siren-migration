@@ -43,10 +43,10 @@ Siren 服务端已改到协议 v3 并在 Siren 内验证通过（类型检查干
 | `input-turn.ts` | 一个用户回合的生命周期：多条识别流滚动、等终稿期间重新开口则撤销交棒、只提交一次 |
 | `output-plan.ts` | 输出计划：回复→片段（sequence、attempt）及各自状态；五个事实分开记录 |
 | `output-engine.ts` | 读模型流（永不因播放停下）→ 分段 → 按水位合成 → 下发 PCM → 播放投影；明确舍弃；filler 门禁 |
-| `tts-scheduler.ts` | 全局统一 TTS 调度：本地 provider 一个推理槽；通话片段优先；活动通话内不启动声音设计；排队/推理期限分开计量 |
+| `tts-scheduler.ts` | 统一 TTS 调度器（本地 provider 一个推理槽；通话片段优先；活动通话内不启动声音设计；排队/推理期限分开计量）。**目前只接了通话片段**，见 §4.0 第 1 条 |
 | `call-events.ts` | 通话事件（接通/拒接/未接/取消/结束/环境观察）先落库再至少一次投递到宿主 |
 | `proactive-gate.ts` | 通话内主动发言门禁（合格空闲约 20 秒一次机会；开场占用初始机会；用户活动后才重新开放） |
-| `environment-observer.ts` | 环境观察的来源窗口与生命周期（**尚未接到 O**） |
+| `environment-observer.ts` | 环境观察的来源窗口与生命周期（**尚未接到 O，也没有任何测试**） |
 | `call-session.ts` / `call-center.ts` / `call-recorder.ts` | 协议入口与协调 / 建呼鉴权注册 / 话轮与音频留档 |
 
 存储：迁移 007（`call_events`、`call_segment_playback`、`voice_assets` 来源字段）。
@@ -115,6 +115,29 @@ provider：`packages/providers/local-tts/`（含服务补丁 `server/0001-piece-
 - 基线时失败过的 `volc-tts-bidirectional`“连接复用”用例（401）：现在通过，但把 provider 换回原始代码也 3/3 通过——不是我修好的，原因未明，记为未复现。
 
 ## 4. 未完成清单（按建议顺序）
+
+### 4.0 已提交代码里的已知缺口（都是我核对过代码的，接手先处理）
+
+1. **统一 TTS 调度器只接了通话片段。** `ttsScheduler.run` 的唯一调用点是 `call-center.ts` 的通话片段合成。
+   语音条（`VoiceService.speakNow` / `synthesizeAudio` → `asyncTts.synthesize`）和将来的试音、声音设计都直接调 provider，
+   没经过调度器——本地单模型下会和通话片段撞车（服务端回 409）。我之前汇报里说的“统一调度已验证”只对调度器类本身成立，接线没做完。
+2. **PCM 水位估算只在 `playback_progress` 回执里刷新**（`output-engine.ts` 的 `onPlaybackProgress`）。
+   客户端如果只发 `playback_drained` 不发 progress，`sentSinceReportMs` 只增不减，累计 15 秒音频后合成会永久停住。
+   要两头修：客户端至少每 ~500ms 和每次播放状态变化发一次 progress；服务端在 drained 时也要重估。
+3. **开场/主动话轮不落 `call_turns`。** 它们的回复音频会留档，但 `GET /v1/calls/:id/turn-audio` 按 `call_turns` 出清单，
+   所以 estómago 的 `CallReplyLinkService` 按 `turn_id` 对不上这些回复。需要决定：落库（turn_index 怎么排）还是另给关联方式。
+4. **`GET /health` 会等本地 TTS 探测**（`routes/health.ts` 里 `await deps.localTts()`），本地服务配了但挂掉时最长等 `LOCAL_TTS_CONNECT_TIMEOUT_MS`（默认 5000ms）。
+5. **完全没有单元测试的新代码**：`LocalTtsProvider`、`TencentStreamAsrProvider`（含签名 `buildSignedUrl`——执行稿 6.8 要求的确定性协议测试没写）、`EnvironmentObserver`。
+6. **“远处旁人不会被记成乔乔”目前没有机制**（执行稿 5.9 的声纹/前景声证据没做），只靠浏览器 AEC。要么实现，要么在界面上如实说明限制——需要裁定。
+7. **本地 TTS 冒烟的前置条件**：`LOCAL_TTS_SERVER_REVISION`、`LOCAL_TTS_MODEL_REVISION` 必须显式配置（否则装配时报“配置不全”）；
+   本地 provider 没有内置默认音色，必须有 `data/voices/*.json` 里 `provider:"local"` 且带 `recipe` 的档案，否则建呼报 `voice profile not found`。
+8. **现在的 estómago 会对程序触发话轮回 422**（`voice-stream.ts` 要求 `text` 非空），所以联调前每通电话的开场话轮在 Siren 侧都会报 `core_http_error`。estómago 迁好后才消失。
+9. **缺包检测在客户端做**：Siren 按序下发，客户端要核对每个片段的 `sequence` 连续，不连续就发 `playback_failed`（不要补静音）。
+10. **给重写客户端的人：旧帧已删除。** 上行 `start/end/abort/interrupt`；下行 `input_started/partial/asr/pcm_end/interrupted`。v3 的完整帧见 §3.2。
+11. **语音条（R03）的核对没做**：MediaRecorder 真正开始、第一段 Blob、拼接、ASR 转码（estómago `useEstomago.ts`）。
+12. **除 `REALTIME_PROTOCOL.md` 外**，`docs/PROVIDERS.md` 也没有 local / tencent provider 的说明。
+
+### 4.1 顺序
 
 1. **拆分两个超长文件**（执行稿 §3.8 不允许把逻辑堆回 CallSession）：`call-session.ts` 可拆出输入回合协调、话轮落账、软结束；`output-engine.ts` 可拆出片段合成与 PCM 分帧、播放回执、等待音。
 2. **estómago 前端迁到 v3**（P2/P3/P7）：
