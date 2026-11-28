@@ -85,7 +85,7 @@ export class VolcBatchTtsProvider implements BatchTtsProvider {
     }
     const audio = Buffer.from(payload.data, 'base64');
     const durationMs = Math.round(parseFloat(payload.duration ?? '0') * 1000) || 0;
-    return { audio, format: request.format, sampleRate, durationMs };
+    return { audio, format: request.format, sampleRate, durationMs, completeness: 'complete' };
   }
 }
 

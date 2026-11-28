@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MockAsrProvider } from '@siren/provider-mock';
-import { PrebufferedAsrSession } from '@siren/voice-core';
+import { AsrPrebufferOverflowError, PrebufferedAsrSession } from '@siren/voice-core';
 
 /** 延迟建连的 ASR Provider：验证 prebuffer 不丢句首（规范第 22 节） */
 class DelayedAsrProvider extends MockAsrProvider {
@@ -39,17 +39,17 @@ describe('ASR Prebuffer', () => {
     expect(result.text).toBe('句首完整。');
   });
 
-  it('容量保护：超限时丢弃最旧数据而非崩溃', async () => {
+  it('容量保护：缓冲满时显式溢出——保留已缓冲的开头、不静默覆盖句首，end() 明确报错', async () => {
     const provider = new DelayedAsrProvider(30);
     const session = new PrebufferedAsrSession(provider, {}, {}, 6400);
     const ready = session.connect();
     session.feed(Buffer.alloc(3200, 1));
     session.feed(Buffer.alloc(3200, 2));
-    session.feed(Buffer.alloc(3200, 3)); // 超过 6400，最早一块被丢
-    expect(session.bufferedBytes).toBeLessThanOrEqual(6400);
+    session.feed(Buffer.alloc(3200, 3)); // 超过 6400
+    expect(session.didOverflow).toBe(true);
+    expect(session.bufferedBytes).toBe(6400); // 最开头的两块仍在（没有被丢）
     await ready;
-    const result = await session.end();
-    expect(result.text).toBe('句首完整。');
+    await expect(session.end()).rejects.toBeInstanceOf(AsrPrebufferOverflowError);
   });
 
   it('ready 之后的数据直接透传', async () => {
@@ -84,9 +84,9 @@ describe('ASR Prebuffer', () => {
         await new Promise((resolve) => setTimeout(resolve, 40));
         const stream = await super.createStream(options, {
           ...handlers,
-          onPartial: (text) => {
-            received.push(text);
-            handlers.onPartial?.(text);
+          onResult: (update) => {
+            received.push(update.text);
+            handlers.onResult?.(update);
           }
         });
         const innerAbort = stream.abort.bind(stream);

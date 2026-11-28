@@ -12,16 +12,16 @@ describe('call invites（A09/A10/A12 核心离线合同）', () => {
     repo.create({ id: 'inv-1', conversationId: 'c1', ttlMs: 1000, now });
     expect(repo.get('inv-1')!.state).toBe('pending');
     // 未到期：回收零行
-    expect(repo.sweepExpired(now + 500)).toBe(0);
+    expect(repo.sweepExpired(now + 500)).toHaveLength(0);
     expect(repo.get('inv-1')!.state).toBe('pending');
     // 到期：一跳回收，唯一终态 + 版本推进
-    expect(repo.sweepExpired(now + 1500)).toBe(1);
+    expect(repo.sweepExpired(now + 1500)).toHaveLength(1);
     const row = repo.get('inv-1')!;
     expect(row.state).toBe('expired');
     expect(row.state_version).toBe(2);
     expect(row.ended_reason).toBe('invite_expired');
     // 再扫幂等
-    expect(repo.sweepExpired(now + 2000)).toBe(0);
+    expect(repo.sweepExpired(now + 2000)).toHaveLength(0);
     db.close();
   });
 
@@ -39,7 +39,7 @@ describe('call invites（A09/A10/A12 核心离线合同）', () => {
     const ok = repo.transition('inv-3', 'accepted', { now: now + 100, onlyBeforeExpiry: true });
     expect(ok.changed).toBe(true);
     expect(ok.row.state).toBe('accepted');
-    expect(repo.sweepExpired(now + 5000)).toBe(0); // accepted 不被过期回收
+    expect(repo.sweepExpired(now + 5000)).toHaveLength(0); // accepted 不被过期回收
     db.close();
   });
 
@@ -53,7 +53,7 @@ describe('call invites（A09/A10/A12 核心离线合同）', () => {
     const again = repo.transition('inv-4', 'accepted', { now: now + 1000, onlyBeforeExpiry: true });
     expect(again.changed).toBe(false);
     expect(again.row.state).toBe('declined'); // 拒接是用户选择：不因后续接听/过期改写
-    expect(repo.sweepExpired(now + 120_000)).toBe(0); // declined 不是自然未接
+    expect(repo.sweepExpired(now + 120_000)).toHaveLength(0); // declined 不是自然未接
     // 重复取消同键幂等
     repo.create({ id: 'inv-5', conversationId: 'c1', ttlMs: 60_000, now });
     expect(repo.transition('inv-5', 'cancelled', { now }).row.state).toBe('cancelled');
@@ -88,7 +88,7 @@ describe('R7-01 语义在迁移 004 后保持', () => {
     migrate(db); migrate(db);
     const row = db.prepare('SELECT outcome FROM call_turns WHERE id=?').get('old') as { outcome: string | null };
     expect(row.outcome).toBeNull();
-    expect((db.prepare('SELECT max(version) AS v FROM _migrations').get() as { v: number }).v).toBe(6);
+    expect((db.prepare('SELECT max(version) AS v FROM _migrations').get() as { v: number }).v).toBe(7); // 007：通话事件 + 逐片段播放事实
     db.close();
   });
 });

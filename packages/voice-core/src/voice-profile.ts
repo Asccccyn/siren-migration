@@ -9,17 +9,33 @@ import {
   SIREN_EMOTIONS,
   type ProviderKind,
   type SirenEmotion,
-  type VoiceProfile
+  type VoiceProfile,
+  type VoiceRecipe
 } from '@siren/contracts';
 
-/** A profile belongs to the TTS provider used by this operation, never to the ASR provider. */
+export const PROVIDER_KINDS: readonly ProviderKind[] = ['volc', 'elevenlabs', 'local', 'mock'];
+
+/** provider 名称里允许带括号注释（如 "volc(seed-2.0-bidi)"），兼容性只看括号前的主体 */
+function providerFamily(name: string): string {
+  return name.split('(')[0].trim();
+}
+
+/**
+ * 档案属于本次操作所用的 TTS provider，从不属于 ASR provider。
+ * profile.provider 与实际选中的 provider 必须一致：不一致时明确失败，不沿旧默认值回落。
+ */
 export function assertTtsProfileCompatible(profile: VoiceProfile, activeProviderName?: string): void {
-  if (!activeProviderName) return; // Directly injected providers may omit operational metadata.
-  const actual = activeProviderName.split('(')[0].trim();
-  if (actual === 'mock') return; // Mock generates synthetic audio and does not consume a vendor voice ID.
+  if (!activeProviderName) return; // 直接注入的 providers 可以不带运行元数据
+  const actual = providerFamily(activeProviderName);
+  if (actual === 'mock') return; // Mock 生成合成音频，不消费供应商音色 ID
   if (profile.provider !== actual) {
     throw new ProviderError('provider_unavailable', actual,
       `voice profile provider ${profile.provider} is incompatible with configured TTS provider ${actual}`);
+  }
+  if (actual === 'local' && !profile.recipe) {
+    // 本地 provider 缺少音色来源映射：不能靠 provider 侧缓存或默认音色顶上
+    throw new ProviderError('provider_unavailable', 'local',
+      `voice profile ${profile.id} has no recipe: the local provider needs a persisted voice source`);
   }
 }
 
@@ -27,6 +43,8 @@ export class VoiceProfileRegistry {
   private readonly profiles = new Map<string, VoiceProfile>();
   /** 各 Provider 的环境变量回退音色 */
   private readonly fallbackVoiceIds: Partial<Record<ProviderKind, string>>;
+  /** 档案目录（持久化写回用） */
+  private dir: string | null = null;
 
   constructor(fallbackVoiceIds: Partial<Record<ProviderKind, string>> = {}) {
     this.fallbackVoiceIds = fallbackVoiceIds;
@@ -39,6 +57,7 @@ export class VoiceProfileRegistry {
   async loadFromDir(dir: string): Promise<{ loaded: number; warnings: string[] }> {
     const warnings: string[] = [];
     let entries: string[] = [];
+    this.dir = dir;
     try {
       entries = await readdir(dir);
     } catch {
@@ -69,6 +88,10 @@ export class VoiceProfileRegistry {
     return profile;
   }
 
+  has(id: string): boolean {
+    return this.profiles.has(id);
+  }
+
   list(): VoiceProfile[] {
     return [...this.profiles.values()];
   }
@@ -82,6 +105,16 @@ export class VoiceProfileRegistry {
     return profile.voiceId || this.fallbackVoiceIds[profile.provider] || '';
   }
 
+  /**
+   * 声音设计产物入库：新建或推进既有档案的版本（声音身份 = 档案 id + 版本）。
+   * 档案正本在这里；provider 侧的 voice_id / 编码音色只是可重建的缓存。
+   */
+  upsert(profile: VoiceProfile): VoiceProfile {
+    const existing = this.profiles.get(profile.id);
+    const next: VoiceProfile = { ...profile, version: (existing?.version ?? profile.version ?? 0) + 1 };
+    this.profiles.set(next.id, next);
+    return next;
+  }
 }
 
 export function validateProfile(raw: unknown): VoiceProfile {
@@ -94,6 +127,9 @@ export function validateProfile(raw: unknown): VoiceProfile {
   const defaultEmotion = validateEmotion(record.defaultEmotion, 'neutral');
   const defaultSpeed = typeof record.defaultSpeed === 'number' ? record.defaultSpeed : 1.0;
   const emotionMap = validateEmotionMap(record.emotionMap);
+  const recipe = validateRecipe(record.recipe);
+  const version = typeof record.version === 'number' && Number.isInteger(record.version) && record.version >= 0 ? record.version : 0;
+  const defaultDirection = typeof record.defaultDirection === 'string' && record.defaultDirection.trim() ? record.defaultDirection.trim() : undefined;
   return {
     id,
     displayName,
@@ -102,7 +138,10 @@ export function validateProfile(raw: unknown): VoiceProfile {
     voiceId: typeof record.voiceId === 'string' ? record.voiceId : '',
     defaultEmotion,
     defaultSpeed,
-    ...(emotionMap ? { emotionMap } : {})
+    version,
+    ...(emotionMap ? { emotionMap } : {}),
+    ...(recipe ? { recipe } : {}),
+    ...(defaultDirection ? { defaultDirection } : {})
   };
 }
 
@@ -113,8 +152,38 @@ function requireString(record: Record<string, unknown>, key: string): string {
 }
 
 function requireProvider(value: unknown): ProviderKind {
-  if (value === 'volc' || value === 'elevenlabs' || value === 'mock') return value;
-  throw new Error('field "provider" must be one of volc | elevenlabs | mock');
+  if (typeof value === 'string' && (PROVIDER_KINDS as readonly string[]).includes(value)) return value as ProviderKind;
+  throw new Error(`field "provider}" must be one of ${PROVIDER_KINDS.join(' | ')}`);
+}
+
+function validateRecipe(value: unknown): VoiceRecipe | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object') throw new Error('field "recipe" must be an object');
+  const record = value as Record<string, unknown>;
+  if (record.kind === 'design') {
+    return {
+      kind: 'design',
+      description: requireString(record, 'description'),
+      seed: requireInteger(record.seed, 'recipe.seed'),
+      modelRevision: requireString(record, 'modelRevision'),
+      referenceAssetId: requireString(record, 'referenceAssetId'),
+      referenceText: requireString(record, 'referenceText')
+    };
+  }
+  if (record.kind === 'clone') {
+    return {
+      kind: 'clone',
+      modelRevision: requireString(record, 'modelRevision'),
+      referenceAssetId: requireString(record, 'referenceAssetId'),
+      referenceText: requireString(record, 'referenceText')
+    };
+  }
+  throw new Error('field "recipe.kind" must be design | clone');
+}
+
+function requireInteger(value: unknown, key: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) throw new Error(`field "${key}" must be an integer`);
+  return value;
 }
 
 function validateEmotion(value: unknown, fallback: SirenEmotion): SirenEmotion {

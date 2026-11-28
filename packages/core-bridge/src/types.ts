@@ -3,32 +3,60 @@
  * Siren 不直接绑定任何 LLM；人格 / 记忆 / 对话历史 / 工具全部由Peer Core 负责。
  */
 
+/**
+ * 本通话此前一条回复的播放事实（片段粒度；没有词级对齐，不伪造"已听字数"）。
+ * 宿主据此让模型区分"生成了什么"与"她实际听到了什么"。
+ */
+export interface CorePlaybackReport {
+  responseId: string;
+  segmentsTotal: number;
+  segmentsDrained: number;
+  /** 部分播放的片段（最多一条）：已播采样帧 / 应有采样帧 */
+  partial?: { sequence: number; playedSamples: number; totalSamples: number | null };
+  /** 从未出声的片段序号范围 */
+  unplayedFrom: number | null;
+  /** 被用户明确舍弃 */
+  discarded: boolean;
+}
+
+/** 程序触发的通话话轮：没有用户发言，由 S 的同一通话控制器给出的一次发言机会 */
+export type CoreCallTrigger =
+  | { kind: 'call_opening'; eventId: string; opportunityId: string }
+  | { kind: 'proactive_opportunity'; eventId: string; opportunityId: string };
+
 export interface CoreTurnInput {
   conversationId?: string;
   callId: string;
   turnId: string;
+  /** 用户话轮的最终转写；程序触发话轮为空串 */
   text: string;
   modality: 'voice_call';
   /** 2026-10-24 协议②：本轮用户原声资产引用（siren:<voice_asset_id>）——est 取回字节绑
    *  消息附件，供 oído 快证据/按需深听；缺省=该轮无原声（纯文本轮）。 */
   audioRef?: string;
-  /** Prior interrupted reply, with explicitly limited playback evidence. */
-  interruptedTurn?: CoreInterruption;
-}
-
-export interface CoreInterruption {
-  turnId: string;
-  inputId: string;
-  outputStreamId: string;
-  playback: { basis: 'unknown' } | { basis: 'client_reported'; playedMs: number };
+  /** 本通话此前回复的"已生成 vs 已播"事实（随下一次用户话轮上报） */
+  playbackReport?: CorePlaybackReport[];
+  /** 程序触发的通话话轮（开场机会 / 主动发言机会） */
+  trigger?: CoreCallTrigger;
 }
 
 export interface CoreDelta {
   text: string;
 }
 
+/** 宿主对一次话轮接纳的回执（首个 NDJSON 行） */
+export interface CoreAdmission {
+  estTurnId: string;
+  replayed: boolean;
+}
+
 export interface CoreBridge {
-  streamReply(input: CoreTurnInput): AsyncIterable<CoreDelta>;
+  /**
+   * onAdmission：宿主确认接纳后立即回调（含宿主话轮标识，供排队中的机会话轮按真实终态取消）。
+   * 迭代结束 = 宿主已给出 done；宿主正常 EOF 而无 done 视为不完整。
+   */
+  streamReply(input: CoreTurnInput, onAdmission?: (admission: CoreAdmission) => void): AsyncIterable<CoreDelta>;
+  /** 真取消（挂断 / 明确终结 / 不可恢复故障）：必须传到执行本身 */
   cancel(turnId: string): Promise<void>;
 }
 

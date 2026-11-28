@@ -76,19 +76,52 @@ export interface VolcAsrFullRequest {
     result_type: string;
     sequence: number;
     end_window_size: number;
+    /**
+     * 热词直传（识别提示，不是强制替换）：`context` 是 JSON 字符串
+     * `{"hotwords":[{"word":"…"}]}`。官方文档：双向流式支持 100 tokens，热词直传优先于热词表，
+     * 未给出权重字段。没有权重可设，所以也不存在"全表最高强制"的问题。
+     */
+    corpus?: { context: string };
   };
 }
 
-/** 首帧 full client request（options 的 language/uid 真正进入请求，不忽略） */
+/** 热词条数与单条长度的保守上限（双向流式总共约 100 tokens；超出的不发送，不截断词语本身） */
+const HOTWORD_MAX_ITEMS = 16;
+const HOTWORD_MAX_CHARS = 16;
+
+function hasControlOrQuote(word: string): boolean {
+  for (const ch of word) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x20 || ch === '"' || ch === '\\') return true;
+  }
+  return false;
+}
+
+/** 组装 corpus.context；没有合法热词时返回 undefined */
+export function buildHotwordContext(hotwords: string[] | undefined): string | undefined {
+  if (!hotwords || hotwords.length === 0) return undefined;
+  const words: Array<{ word: string }> = [];
+  for (const raw of hotwords) {
+    const word = raw.trim();
+    if (!word || word.length > HOTWORD_MAX_CHARS || hasControlOrQuote(word)) continue;
+    if (words.some((item) => item.word === word)) continue;
+    if (words.length >= HOTWORD_MAX_ITEMS) break;
+    words.push({ word });
+  }
+  return words.length > 0 ? JSON.stringify({ hotwords: words }) : undefined;
+}
+
+/** 首帧 full client request（options 的 language/uid/热词真正进入请求，不忽略） */
 export function buildFullRequest(
   config: VolcAsrStreamConfig,
   requestId: string,
-  options: { language?: string; uid?: string } = {}
+  options: { language?: string; uid?: string; hotwords?: string[] } = {}
 ): Buffer {
   // v3 鉴权以握手 header 为准；首帧 app 字段为兼容保留——
   // 新版 API Key 模式下以 key 作为调用方标识填充
   const appIdentity = config.apiKey || config.appId;
   const appSecret = config.apiKey || config.accessToken;
+  const context = buildHotwordContext(options.hotwords);
   const full: VolcAsrFullRequest = {
     app: { appid: appIdentity, token: appSecret },
     user: { uid: options.uid ?? 'siren' },
@@ -106,7 +139,8 @@ export function buildFullRequest(
       show_utterances: true,
       result_type: 'single',
       sequence: 1,
-      end_window_size: 200
+      end_window_size: 200,
+      ...(context ? { corpus: { context } } : {})
     }
   };
   return encodeFrame(headerByte(MSG_FULL_CLIENT_REQUEST, 0x00), Buffer.from(JSON.stringify(full), 'utf8'));

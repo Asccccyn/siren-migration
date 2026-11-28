@@ -306,7 +306,9 @@ export class VoiceService {
           transcript: {
             text: existing.transcript ?? '',
             language: existing.language ?? 'zh-CN',
-            durationMs: existing.durationMs
+            durationMs: existing.durationMs,
+            finality: 'final',
+            segments: []
           },
           asset: await this.withAudioUrl(existing)
         };

@@ -96,7 +96,8 @@ export class ElevenLabsTtsProvider implements TtsProvider, StreamTtsProvider {
       durationMs:
         mapped.actualFormat === 'mp3'
           ? estimateMp3DurationMs(audio.length, 128)
-          : Math.round((audio.length / 2 / mapped.actualSampleRate) * 1000)
+          : Math.round((audio.length / 2 / mapped.actualSampleRate) * 1000),
+      completeness: 'complete'
     };
   }
 
@@ -120,17 +121,24 @@ export class ElevenLabsTtsProvider implements TtsProvider, StreamTtsProvider {
         throw new ProviderError('tts_failed', 'elevenlabs', 'tts stream body missing');
       }
       reader = response.body.getReader();
+      // 一块前瞻：HTTP 响应体正常结束（不是网络中断）时，最后一块带完成状态
+      let pendingFrame: Buffer | null = null;
+      const emit = function* (frame: Buffer): Generator<PcmChunk> {
+        if (pendingFrame) yield { audio: pendingFrame, sampleRate };
+        pendingFrame = frame;
+      };
       while (true) {
         if (signal?.aborted) throw new ProviderError('tts_failed', 'elevenlabs', 'tts aborted');
         const { done, value } = await reader.read();
         if (done) break;
         for (const frame of framer.push(Buffer.from(value))) {
-          yield { audio: frame, sampleRate };
+          yield* emit(frame);
         }
       }
       for (const frame of framer.flush()) {
-        yield { audio: frame, sampleRate };
+        yield* emit(frame);
       }
+      if (pendingFrame) yield { audio: pendingFrame, sampleRate, finish: { completeness: 'complete' } };
     } catch (error) {
       if (error instanceof ProviderError) throw error;
       if (signal?.aborted) {

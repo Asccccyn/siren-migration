@@ -1,0 +1,435 @@
+/**
+ * 用户回合（协议 v3）：一次最终交棒的完整生命周期。
+ *
+ * 一个 InputTurn = 一个 input_id。多次停顿、多条识别流可以同属一个回合。
+ * - 采集保完整：回合自己的音频从起声前的引导音开始连续保存（受单回合预算约束）；
+ * - 识别流按需滚动：长静音释放连接、长发言在无声处换流，边界按采样位置对账；
+ * - 交棒只由 HandoffController 判定；在音频帧上按静音时长评估，不用独立计时器
+ *   与前端竞相提交；
+ * - 最终提交是一次受控步骤：记录音频截止位置 → 收齐该范围的合法 final → 等待期间
+ *   重新起声则撤销并继续同一回合 → 不可撤销点之后再来的发言属于下一回合。
+ */
+import { randomUUID } from 'node:crypto';
+import type { AsrStreamHandlers, InputState, StreamAsrOptions, StreamAsrProvider, TranscriptResult, VoiceProfile } from '@siren/contracts';
+import { errorFields, type Logger } from '@siren/telemetry';
+import { AsrPrebufferOverflowError, PrebufferedAsrSession } from './asr-prebuffer.ts';
+import type { CaptureGuard } from './capture-guard.ts';
+import type { HandoffController } from './handoff-controller.ts';
+import { PositionedAudio } from './positioned-audio.ts';
+import { TranscriptDraft } from './transcript-draft.ts';
+
+export type InputCancelReason = 'no_speech' | 'muted_empty' | 'call_ended' | 'capture_lost';
+export type InputFailCode = 'asr_failed' | 'asr_timeout' | 'audio_budget_exceeded' | 'input_unavailable';
+
+export type InputOutcome =
+  | {
+      kind: 'committed';
+      inputId: string;
+      turnId: string;
+      text: string;
+      degraded: boolean;
+      /** 该回合的完整上行音频（含起声引导音），供原声留档 */
+      pcm: Buffer[];
+      audioFromPos: number;
+      endPos: number;
+    }
+  | { kind: 'cancelled'; inputId: string; reason: InputCancelReason; pcm: Buffer[]; audioFromPos: number }
+  | { kind: 'failed'; inputId: string; code: InputFailCode; pcm: Buffer[]; audioFromPos: number };
+
+export interface InputTurnHooks {
+  onDraft(text: string, revision: number): void;
+  /** 最后一段有声结束（声学事实，用于延迟口径） */
+  onVoiceOff?(): void;
+  onState(state: InputState, reason?: string): void;
+  onDone(outcome: InputOutcome): void;
+}
+
+interface StreamSlot {
+  index: number;
+  session: PrebufferedAsrSession;
+  fromPos: number;
+  fedToPos: number;
+  state: 'open' | 'ending' | 'ended' | 'failed' | 'cancelled';
+  endPromise: Promise<void> | null;
+  error: unknown;
+  /** 在有声处被硬换流：边界可能切到词 */
+  boundaryRisk: boolean;
+}
+
+export interface InputTurnParams {
+  sampleRate: number;
+  onsetLeadInMs: number;
+  inputMaxAudioBytes: number;
+  prebufferMaxBytes: number;
+  asr: { connectTimeoutMs: number; finalWaitMs: number; idleRollMs: number; streamSoftMaxMs: number; streamHardMaxMs: number };
+  hotwords?: string[];
+}
+
+export class InputTurn {
+  readonly inputId: string;
+  private readonly log: Logger;
+  private state: 'open' | 'finalizing' | 'done' = 'open';
+  private readonly audio = new PositionedAudio();
+  private audioFromPos: number;
+  private readonly draft = new TranscriptDraft();
+  private readonly streams: StreamSlot[] = [];
+  private current: StreamSlot | null = null;
+  /** 最近一条已结束识别流覆盖到的位置（换流边界） */
+  private streamBoundaryPos: number;
+  private everVoiced = false;
+  private voiced = true;
+  /** 当前这段无声的起点（采样位置） */
+  private unvoicedFromPos: number | null = null;
+  private wantsRoll = false;
+  private finalizeGeneration = 0;
+  private pendingTurnId: string | null = null;
+
+  constructor(
+    private readonly deps: {
+      inputId: string;
+      callId: string;
+      asr: StreamAsrProvider;
+      language: string;
+      profile?: VoiceProfile;
+      logger: Logger;
+      guard: CaptureGuard;
+      handoff: HandoffController;
+      params: InputTurnParams;
+      hooks: InputTurnHooks;
+    }
+  ) {
+    this.inputId = deps.inputId;
+    this.log = deps.logger.child({ component: 'input-turn', call_id: deps.callId, input_id: deps.inputId });
+    this.audioFromPos = 0;
+    this.streamBoundaryPos = 0;
+  }
+
+  get isActive(): boolean {
+    return this.state !== 'done';
+  }
+
+  get isFinalizing(): boolean {
+    return this.state === 'finalizing';
+  }
+
+  get currentText(): string {
+    return this.draft.text.trim();
+  }
+
+  get currentRevision(): number {
+    return this.draft.revision;
+  }
+
+  get handoffDegraded(): boolean {
+    return this.deps.handoff.degraded;
+  }
+
+  get openStreamCount(): number {
+    return this.streams.filter((slot) => slot.state === 'open' || slot.state === 'ending').length;
+  }
+
+  /** 起声：从起声前的引导音开始保留音频，并开第一条识别流 */
+  start(onsetPos: number, now: number): void {
+    const guard = this.deps.guard;
+    const requestedFrom = Math.max(0, onsetPos - this.samplesFor(this.deps.params.onsetLeadInMs));
+    const slice = guard.sliceFrom(requestedFrom);
+    this.audioFromPos = slice.actualFromPos;
+    this.streamBoundaryPos = slice.actualFromPos;
+    if (slice.missingSamples > 0) {
+      // 环形缓存没能保住全部引导音：如实记录（不补静音冒充完整）
+      this.log.warn('capture_preroll_missed', { input_id: this.inputId, missing_samples: slice.missingSamples });
+    }
+    if (slice.audio.length > 0) this.audio.append(slice.audio, slice.actualFromPos);
+    this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now);
+    this.deps.hooks.onState('speech');
+  }
+
+  /** 新的上行帧。返回 false=该帧不属于本回合（已终结） */
+  onAudio(pcm: Buffer, range: { fromPos: number; toPos: number }): boolean {
+    if (this.state === 'done') return false;
+    if (this.audio.byteLength + pcm.length > this.deps.params.inputMaxAudioBytes) {
+      this.fail('audio_budget_exceeded');
+      return false;
+    }
+    this.audio.append(pcm, range.fromPos);
+    if (this.current?.state === 'open') {
+      this.current.session.feed(pcm);
+      this.current.fedToPos = range.toPos;
+      this.considerRoll();
+    }
+    if (this.state === 'open') this.evaluateHandoff();
+    return true;
+  }
+
+  /** 客户端 VAD 的有声/无声转换。voiced=true 时 pos 是这段有声的起点 */
+  onVoice(voiced: boolean, pos: number, now: number): void {
+    if (this.state === 'done') return;
+    if (voiced) {
+      this.everVoiced = true;
+      this.voiced = true;
+      this.unvoicedFromPos = null;
+      if (this.state === 'finalizing') this.revokeFinalize();
+      if (this.state === 'open' && this.current?.state !== 'open') this.resumeStream(pos, now);
+      if (this.state === 'open') this.deps.hooks.onState('speech');
+      return;
+    }
+    if (!this.voiced) return;
+    this.voiced = false;
+    this.unvoicedFromPos = pos;
+    this.deps.hooks.onVoiceOff?.();
+    if (this.state === 'finalizing') return;
+    if (this.current?.state === 'open' && this.wantsRoll) this.rollCurrent();
+  }
+
+  /** 静音/挂断前的显式收口：有话就交棒，没话就作废 */
+  async finalizeNow(): Promise<void> {
+    if (this.state !== 'open') return;
+    await this.beginFinalize();
+  }
+
+  cancel(reason: InputCancelReason): void {
+    if (this.state === 'done') return;
+    this.state = 'done';
+    this.finalizeGeneration += 1;
+    this.abortStreams();
+    this.deps.hooks.onDone({ kind: 'cancelled', inputId: this.inputId, reason, pcm: this.collectPcm(), audioFromPos: this.audioFromPos });
+  }
+
+  /** 通话终结：静默作废，不再产生任何回调 */
+  destroy(): void {
+    this.state = 'done';
+    this.finalizeGeneration += 1;
+    this.abortStreams();
+  }
+
+  // -------------------------------------------------------------------------
+
+  private openStream(fromPos: number, initial: Buffer | null, fedToPos: number, now: number, attempt = 1): void {
+    const slot: StreamSlot = {
+      index: this.streams.length,
+      session: null as unknown as PrebufferedAsrSession,
+      fromPos,
+      fedToPos,
+      state: 'open',
+      endPromise: null,
+      error: null,
+      boundaryRisk: false
+    };
+    const handlers: AsrStreamHandlers = {
+      onResult: (update) => {
+        if (slot.state !== 'open' && slot.state !== 'ending') return; // 已作废流的迟到结果
+        this.draft.applyResult(slot.index, update.segments);
+        this.deps.hooks.onDraft(this.draft.text, this.draft.revision);
+      },
+      onError: (error) => {
+        this.log.warn('asr_stream_error', errorFields(error));
+      }
+    };
+    const options: StreamAsrOptions = {
+      language: this.deps.language,
+      ...(this.deps.profile ? { profile: this.deps.profile } : {}),
+      ...(this.deps.params.hotwords?.length ? { hotwords: this.deps.params.hotwords } : {})
+    };
+    slot.session = new PrebufferedAsrSession(
+      this.deps.asr,
+      options,
+      handlers,
+      this.deps.params.prebufferMaxBytes,
+      this.deps.params.asr.connectTimeoutMs
+    );
+    if (initial && initial.length > 0) slot.session.feed(initial);
+    const connectStartedAt = Date.now();
+    void slot.session
+      .connect()
+      .then(() => {
+        if (!slot.session.isReady) {
+          // 建连失败：本流没有任何结果。用回合自己保留的音频按同一边界重开一条（至多一次），
+          // 仍失败则明确报识别失败——不让用户对着一条死连接说完一整句。
+          if (slot.state !== 'open') return;
+          slot.state = 'cancelled';
+          slot.session.abort();
+          if (attempt >= 2) {
+            this.fail('asr_failed');
+            return;
+          }
+          this.log.warn('asr_connect_failed_retry', { stream_index: slot.index, ms: Date.now() - connectStartedAt });
+          const slice = this.audio.sliceFrom(fromPos);
+          this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now, attempt + 1);
+          return;
+        }
+        this.log.info('asr_session_ready', {
+          stream_index: slot.index,
+          ms: Date.now() - connectStartedAt,
+          ready: true,
+          buffered_bytes: slot.session.bufferedBytes
+        });
+      })
+      .catch((error: unknown) => {
+        // 建连/补发阶段的异常不能被吞：否则回合会在没有任何结果的情况下走到空草稿作废
+        this.log.error('asr_session_setup_failed', errorFields(error));
+      });
+    this.streams.push(slot);
+    this.current = slot;
+    this.wantsRoll = false;
+  }
+
+  /** 无声期间连接已释放，重新起声：从这段起声的引导音处开新流接续 */
+  private resumeStream(onsetPos: number, now: number): void {
+    const fromPos = Math.max(this.streamBoundaryPos, onsetPos - this.samplesFor(this.deps.params.onsetLeadInMs));
+    const slice = this.audio.sliceFrom(fromPos);
+    this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now);
+  }
+
+  private considerRoll(): void {
+    const slot = this.current;
+    if (!slot || slot.state !== 'open') return;
+    const ageMs = this.msFor(slot.fedToPos - slot.fromPos);
+    const { streamSoftMaxMs, streamHardMaxMs, idleRollMs } = this.deps.params.asr;
+    if (!this.voiced && this.unvoicedFromPos !== null && this.msFor(slot.fedToPos - this.unvoicedFromPos) >= idleRollMs) {
+      this.rollCurrent(); // 长静音：释放云连接，回合继续存在
+      return;
+    }
+    if (ageMs >= streamHardMaxMs) {
+      slot.boundaryRisk = true;
+      this.rollCurrent();
+      return;
+    }
+    if (ageMs >= streamSoftMaxMs) this.wantsRoll = true;
+  }
+
+  private rollCurrent(): void {
+    const slot = this.current;
+    if (!slot || slot.state !== 'open') return;
+    this.streamBoundaryPos = slot.fedToPos;
+    this.endSlot(slot);
+    this.current = null;
+    this.wantsRoll = false;
+    if (slot.boundaryRisk) {
+      this.log.warn('asr_stream_hard_roll', { stream_index: slot.index, boundary_pos: slot.fedToPos });
+    }
+  }
+
+  private endSlot(slot: StreamSlot): void {
+    slot.state = 'ending';
+    slot.endPromise = slot.session.end().then(
+      (result) => {
+        if (slot.state !== 'ending') return;
+        slot.state = 'ended';
+        this.draft.sealStream(slot.index, result);
+        this.deps.hooks.onDraft(this.draft.text, this.draft.revision);
+      },
+      (error: unknown) => {
+        if (slot.state !== 'ending') return;
+        slot.state = 'failed';
+        slot.error = error;
+      }
+    );
+  }
+
+  private evaluateHandoff(): void {
+    if (this.unvoicedFromPos === null) return;
+    const position = this.deps.guard.position;
+    const silenceMs = this.msFor(position - this.unvoicedFromPos);
+    const text = this.draft.text;
+    const evaluation = this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText }, silenceMs);
+    this.deps.hooks.onState(evaluation.state);
+    if (evaluation.action === 'cancel_empty') {
+      this.cancel('no_speech');
+    } else if (evaluation.action === 'handoff') {
+      void this.beginFinalize();
+    }
+  }
+
+  private async beginFinalize(): Promise<void> {
+    if (this.state !== 'open') return;
+    this.state = 'finalizing';
+    const generation = ++this.finalizeGeneration;
+    this.pendingTurnId = randomUUID();
+    this.deps.hooks.onState('finalizing');
+    // 候选音频截止位置：此后到达的发言若在不可撤销点之前，撤销本次交棒
+    const cutoffPos = this.deps.guard.position;
+    if (this.current?.state === 'open') {
+      this.streamBoundaryPos = this.current.fedToPos;
+      this.endSlot(this.current);
+      this.current = null;
+    }
+    const pending = this.streams.filter((slot) => slot.state === 'ending');
+    let timer: NodeJS.Timeout | undefined;
+    const settled = Promise.all(pending.map((slot) => slot.endPromise));
+    const timedOut = await Promise.race([
+      settled.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), this.deps.params.asr.finalWaitMs);
+        timer.unref?.();
+      })
+    ]);
+    if (timer) clearTimeout(timer);
+    if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return; // 已被重新起声撤销
+    if (timedOut) {
+      this.fail('asr_timeout');
+      return;
+    }
+    const failed = this.streams.find((slot) => slot.state === 'failed' || slot.state === 'ending');
+    if (failed) {
+      this.fail('asr_failed');
+      return;
+    }
+    const text = this.draft.text.trim();
+    if (!text) {
+      this.cancel('no_speech');
+      return;
+    }
+    this.state = 'done';
+    this.deps.hooks.onState('committed');
+    this.deps.hooks.onDone({
+      kind: 'committed',
+      inputId: this.inputId,
+      turnId: this.pendingTurnId,
+      text,
+      degraded: this.draft.degraded,
+      pcm: this.collectPcm(),
+      audioFromPos: this.audioFromPos,
+      endPos: cutoffPos
+    });
+  }
+
+  /** 等终稿期间重新起声：撤销本次交棒，继续同一回合 */
+  private revokeFinalize(): void {
+    this.finalizeGeneration += 1;
+    this.state = 'open';
+  }
+
+  private fail(code: InputFailCode): void {
+    if (this.state === 'done') return;
+    this.state = 'done';
+    this.finalizeGeneration += 1;
+    this.abortStreams();
+    this.deps.hooks.onState('failed', code);
+    this.deps.hooks.onDone({ kind: 'failed', inputId: this.inputId, code, pcm: this.collectPcm(), audioFromPos: this.audioFromPos });
+  }
+
+  private abortStreams(): void {
+    for (const slot of this.streams) {
+      if (slot.state === 'ended' || slot.state === 'failed' || slot.state === 'cancelled') continue;
+      slot.state = 'cancelled';
+      slot.session.abort();
+    }
+    this.current = null;
+  }
+
+  private collectPcm(): Buffer[] {
+    const slice = this.audio.sliceFrom(this.audioFromPos);
+    return slice.audio.length > 0 ? [slice.audio] : [];
+  }
+
+  private samplesFor(ms: number): number {
+    return Math.round((this.deps.params.sampleRate * ms) / 1000);
+  }
+
+  private msFor(samples: number): number {
+    return (samples / this.deps.params.sampleRate) * 1000;
+  }
+}
+
+export { AsrPrebufferOverflowError };
+export type { TranscriptResult };

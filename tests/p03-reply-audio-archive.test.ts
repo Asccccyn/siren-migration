@@ -1,141 +1,122 @@
+// 回复音频、已发送和已播放是不同事实（协议 v3 下重新表达；原 P03 离线合同）：
+// - 音频资产记"生成了多少"（completeness），播放证据另存；drain 才证明客户端播完；
+// - 流断了：保存部分 PCM，全文不能冒充部分音频的转写；
+// - 发完但尚未播完时她挂断：音频仍完整，但话轮不是完成、播放不是 drained；
+// - 空草稿（误触发）仍保留原声；挂断要等正在进行的保存结束后才算收尾。
 import { afterEach, describe, expect, it } from 'vitest';
+import { ProviderError, type TtsProvider, type TtsRequest } from '@siren/contracts';
 import { MockAsrProvider } from '@siren/provider-mock';
-import { MockCoreBridge } from '@siren/core-bridge';
-import type { TtsProvider } from '@siren/contracts';
-import { openDatabase, CallSessionsRepository, CallTurnsRepository, VoiceAssetsRepository } from '@siren/storage';
-import { CallSession, CascadeRealtimeProvider, FillerManager } from '@siren/voice-core';
-import { TEST_PROFILE, silentLogger, testConfig, waitFor } from './helpers.ts';
+import { deferred, destroyRigSessions, framesOf, say, setup, tick, until } from './v3-helpers.ts';
 
-const cleanups: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+afterEach(() => destroyRigSessions());
 
-function harness(tts: TtsProvider, opts: { final?: string; beforePut?: (key: string) => Promise<void> } = {}) {
-  const db = openDatabase(':memory:');
-  const assets = new VoiceAssetsRepository(db);
-  const turns = new CallTurnsRepository(db);
-  new CallSessionsRepository(db).insert({ id: 'p03', conversation_id: 'primary', voice_profile: TEST_PROFILE.id,
-    started_at: Date.now(), ended_at: null, status: 'active', asr_provider: 'mock', tts_provider: 'controlled', created_at: Date.now() });
-  const frames: Array<Record<string, unknown>> = [];
-  const audioOut: Buffer[] = [];
+function memoryStore(beforePut?: (key: string) => Promise<void>) {
   const stored = new Map<string, Buffer>();
-  const session = new CallSession({
-    config: testConfig({ PLAYBACK_DRAIN_TIMEOUT_MS: '2000' }), logger: silentLogger,
-    callId: 'p03', conversationId: 'primary', profile: TEST_PROFILE,
-    voice: new CascadeRealtimeProvider({ name: 'controlled', asr: new MockAsrProvider({ final: opts.final ?? '她的话', finalDelayMs: 1 }), tts }),
-    core: new MockCoreBridge({ reply: '我在。你慢慢说。', intervalMs: 1, charsPerDelta: 100 }),
-    fillers: new FillerManager('/unused-fillers', false, silentLogger),
-    turnsRepo: turns,
-    userAudio: { assetsRepo: assets, store: { put: async (key, bytes) => { await opts.beforePut?.(key); stored.set(key, bytes); } } },
-    send: (data: unknown, binary?: Buffer) => { if (binary) { audioOut.push(binary); return; } frames.push(JSON.parse(String(data))); },
-    bufferedAmount: () => 0, close: () => undefined,
-  });
-  cleanups.push(async () => { session.destroy('test-cleanup'); await session.settled(); db.close(); });
-  session.handleMessage({ t: 'ready', protocol: 2, capabilities: { voice_interrupt: true, playback_drain: true } });
-  const start = () => {
-    session.handleMessage({ t: 'start', input_id: 'in_a' });
-    session.handleBinary(Buffer.alloc(640, 1));
-    session.handleMessage({ t: 'end', input_id: 'in_a' });
+  return {
+    stored,
+    store: {
+      put: async (key: string, bytes: Buffer) => {
+        await beforePut?.(key);
+        stored.set(key, bytes);
+      }
+    }
   };
-  const reply = () => assets.findByMessageId('call-p03-t1-r');
-  const drain = () => session.handleMessage({ t: 'playback_drained', stream_id: frames.find(f => f.t === 'pcm_end')!.stream_id as string });
-  return { session, frames, audioOut, assets, turns, stored, start, reply, drain };
 }
 
-const completeTts: TtsProvider = {
-  synthesize: () => { throw new Error('unexpected batch'); },
-  async *synthesizeStream(request) {
-    yield { audio: Buffer.alloc(960, request.text.startsWith('我') ? 3 : 7), sampleRate: 24000 };
-  },
-};
+/** 每句一帧；可指定第 N 句在出声后断流 */
+function scriptedTts(breakAtSegment: number | null = null): TtsProvider {
+  let index = 0;
+  return {
+    synthesize: () => Promise.reject(new Error('unexpected batch')),
+    async *synthesizeStream(request: TtsRequest) {
+      index += 1;
+      yield { audio: Buffer.alloc(960, request.text.length), sampleRate: 24000 };
+      if (index === breakAtSegment) throw new ProviderError('tts_failed', 'controlled', 'stream broke after prefix');
+      yield { audio: Buffer.alloc(960, 9), sampleRate: 24000, finish: { completeness: 'complete' } };
+    }
+  };
+}
 
 describe('回复音频、已发送和已播放是不同事实', () => {
-  it('正常完成：真实落库、按句顺序保存，drain 才证明客户端播完', async () => {
-    const h = harness(completeTts);
-    h.start();
-    await waitFor(() => h.frames.some(f => f.t === 'pcm_end') && !!h.reply());
-    expect(h.turns.listByCall('p03')).toHaveLength(0);
-    h.drain();
-    await h.session.settled();
-    const rec = h.reply()!;
-    expect(rec.text).toBe('我在。你慢慢说。');
-    expect(rec.transcript).toBe('我在。你慢慢说。');
-    expect(rec.completeness).toBe('complete');
-    const turn = h.turns.listAudioByCall('p03')[0]!;
-    expect(turn.turn_id).toBe(rec.turnId);
-    expect(turn.user_audio!.asset_id).toBe(h.assets.findByMessageId('call-p03-t1-u')!.id);
-    expect(turn.reply_audio!.asset_id).toBe(rec.id);
-    expect(turn.sent_audio_ms).toBe(rec.durationMs);
-    expect(turn.filler_audio_ms).toBe(0);
-    expect(turn.playback).toEqual({ basis: 'client_drained' });
-    const wav = h.stored.get(rec.objectKey)!;
-    expect(wav.subarray(0, 4).toString()).toBe('RIFF');
-    expect(wav[44]).toBe(3);
-    expect(wav[44 + 960]).toBe(7);
+  it('正常完成：音频完整落库、按句顺序；drain 之前不写"已播完"', async () => {
+    const audio = memoryStore();
+    const rig = setup({ tts: scriptedTts(), reply: '我在。你慢慢说。', userAudioStore: audio.store });
+    await rig.client.connect();
+    const id = await say(rig.client, 'in_1');
+    await until(() => framesOf(rig.h, 'segment_end').filter((frame) => frame.response_id === id).length === 2, 4000, 'both segments');
+    await until(() => rig.assets.list({ direction: 'assistant' }).length === 1, 4000, 'reply archived');
+    const reply = rig.assets.list({ direction: 'assistant' })[0]!;
+    expect(reply).toMatchObject({ turnId: id, completeness: 'complete', text: '我在。你慢慢说。', transcript: '我在。你慢慢说。', audioFormat: 'wav' });
+    // 两句各两个 960 字节的块（480 采样 × 2）= 1920 采样 + WAV 头
+    expect(audio.stored.get(reply.objectKey)!.length).toBe(44 + 1920 * 2);
+    expect(rig.client.turnRows().some((row) => row.id === id)).toBe(false); // 播完之前不落终态
+    await rig.client.drainResponse(id);
+    await until(() => rig.client.turnRows().some((row) => row.id === id), 4000, 'turn recorded');
+    const row = rig.client.turnRows().find((item) => item.id === id)!;
+    expect(row.outcome).toBe('completed');
+    expect(JSON.parse(row.playback_json!)).toEqual({ basis: 'client_drained' });
   });
 
-  it('TTS 中断：保存部分 PCM，全文不能冒充部分音频的转写', async () => {
-    const h = harness({
-      synthesize: () => { throw new Error('unexpected batch'); },
-      async *synthesizeStream() { yield { audio: Buffer.alloc(960, 3), sampleRate: 24000 }; throw new Error('controlled transport failure'); },
+  it('合成中断：保存部分 PCM（completeness=partial），全文不能冒充部分音频的转写', async () => {
+    const rig = setup({ tts: scriptedTts(2), reply: '我在。你慢慢说。', userAudioStore: memoryStore().store });
+    await rig.client.connect();
+    await say(rig.client, 'in_1');
+    await until(() => rig.assets.list({ direction: 'assistant' }).length === 1, 4000, 'reply archived');
+    const reply = rig.assets.list({ direction: 'assistant' })[0]!;
+    expect(reply.completeness).toBe('partial');
+    expect(reply.text).toBe('我在。你慢慢说。'); // 生成侧的全文仍在
+    expect(reply.transcript).toBeNull(); // 不能冒充这段音频完整地念了全文
+  });
+
+  it('发完但尚未播完时她挂断：音频仍完整，话轮如实 interrupted、播放证据不是 drained', async () => {
+    const rig = setup({ tts: scriptedTts(), reply: '我在。你慢慢说。', userAudioStore: memoryStore().store });
+    await rig.client.connect();
+    const id = await say(rig.client, 'in_1');
+    await until(() => framesOf(rig.h, 'segment_end').filter((frame) => frame.response_id === id).length === 2, 4000, 'both segments sent');
+    await until(() => rig.assets.list({ direction: 'assistant' }).length === 1, 4000, 'reply archived');
+    rig.h.session.handleMessage({ t: 'hangup' });
+    await rig.h.session.settled();
+    await tick();
+    expect(rig.assets.list({ direction: 'assistant' })[0]!.completeness).toBe('complete'); // 生成完整
+    const row = rig.client.turnRows().find((item) => item.id === id)!;
+    expect(row.outcome).toBe('interrupted');
+    expect(JSON.parse(row.playback_json!)).toEqual({ basis: 'unknown' }); // 不知道她听到了多少
+  });
+
+  it('误触发（空草稿）仍保留原声：只有原声资产，transcript 为空', async () => {
+    const rig = setup({ asr: new MockAsrProvider({ partials: [], final: '', finalDelayMs: 1 }), userAudioStore: memoryStore().store });
+    await rig.client.connect();
+    rig.client.startInput('in_noise');
+    rig.client.feed(200, 0.05);
+    rig.client.voice(false);
+    await rig.client.feed(600);
+    await until(() => rig.assets.list({ direction: 'user' }).length === 1, 4000, 'user audio archived');
+    const user = rig.assets.list({ direction: 'user' })[0]!;
+    expect(user.direction).toBe('user');
+    expect(user.transcript).toBeNull(); // 没有采纳的转写，不伪造
+    expect(rig.assets.list({ direction: 'assistant' })).toHaveLength(0);
+  });
+
+  it('挂断等待正在进行的保存：保存未返回前收尾不落定，返回后资产在', async () => {
+    const gate = deferred<void>();
+    const audio = memoryStore(async (key) => {
+      if (key.endsWith('/audio.wav')) await gate.promise;
     });
-    h.start();
-    await waitFor(() => h.frames.some(f => f.t === 'pcm_end') && !!h.reply());
-    h.drain();
-    await h.session.settled();
-    expect(h.reply()!.completeness).toBe('partial');
-    expect(h.reply()!.transcript).toBeNull();
-    expect(h.reply()!.text).toBe('我在。你慢慢说。');
-    expect(h.turns.listByCall('p03')[0]!.outcome).toBe('tts_failed');
-  });
-
-  it('合成期间打断：立即接新输入，回收旧合成后保留部分音频和播放报告', async () => {
-    const h = harness({
-      synthesize: () => { throw new Error('unexpected batch'); },
-      async *synthesizeStream(_request, signal) {
-        yield { audio: Buffer.alloc(960, 3), sampleRate: 24000 };
-        await new Promise<void>(resolve => { if (signal?.aborted) resolve(); else signal?.addEventListener('abort', () => resolve(), { once: true }); });
-      },
-    });
-    h.start();
-    await waitFor(() => h.audioOut.length > 0);
-    const streamId = h.frames.find(f => f.t === 'pcm')!.stream_id as string;
-    const sent = h.audioOut.length;
-    h.session.handleMessage({ t: 'interrupt', target_input_id: 'in_a', new_input_id: 'in_b', playback: { stream_id: streamId, played_ms: 5 } });
-    expect(h.frames.some(f => f.t === 'input_started' && f.input_id === 'in_b')).toBe(true);
-    await h.session.settled();
-    expect(h.reply()!.completeness).toBe('partial');
-    expect(h.reply()!.transcript).toBeNull();
-    expect(h.audioOut.length).toBe(sent);
-    expect(h.turns.listAudioByCall('p03')[0]!.playback).toEqual({ basis: 'client_reported', played_ms: 5 });
-  });
-
-  it('发完但尚未 drain 时打断：音频仍完整，不能把生成完整误写成播放完成', async () => {
-    const h = harness(completeTts);
-    h.start();
-    await waitFor(() => h.frames.some(f => f.t === 'pcm_end') && !!h.reply());
-    h.session.handleMessage({ t: 'interrupt', target_input_id: 'in_a', new_input_id: 'in_b' });
-    await h.session.settled();
-    expect(h.reply()!.completeness).toBe('complete');
-    expect(h.turns.listAudioByCall('p03')[0]!.playback).toEqual({ basis: 'unknown' });
-    expect(h.turns.listByCall('p03')[0]!.outcome).toBe('interrupted');
-  });
-
-  it('空 ASR 仍保留原声；挂断等待正在进行的保存后才允许关库', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const h = harness(completeTts, { final: '', beforePut: () => gate });
-    cleanups.unshift(async () => release());
-    h.start();
-    await waitFor(() => h.frames.some(f => f.t === 'notice' && f.code === 'empty_transcript'));
-    h.session.destroy('client_closed');
+    const rig = setup({ userAudioStore: audio.store });
+    await rig.client.connect();
+    rig.client.startInput('in_1');
+    await rig.client.speak();
+    rig.client.voice(false);
+    rig.client.startInput('in_cancel'); // 作废当前回合（协议上不合法的二次起声按续说处理，这里直接静音收口）
+    rig.h.session.handleMessage({ t: 'mute', muted: true, pos: rig.client.pos });
+    await until(() => framesOf(rig.h, 'input_committed').length === 1, 4000, 'commit on mute');
+    rig.h.session.handleMessage({ t: 'hangup' });
     let settled = false;
-    const saving = h.session.settled().then(() => { settled = true; });
-    await new Promise(resolve => setImmediate(resolve));
-    expect(settled).toBe(false);
-    release();
-    await saving;
-    expect(h.assets.findByMessageId('call-p03-t1-u')!.transcript).toBeNull();
-    expect(h.turns.listAudioByCall('p03')[0]!.user_audio).not.toBeNull();
-    expect(h.reply()).toBeUndefined();
+    const settledPromise = rig.h.session.settled().then(() => { settled = true; });
+    await tick();
+    expect(settled).toBe(false); // 保存还挂着
+    gate.resolve();
+    await settledPromise;
+    expect(rig.assets.list({ direction: 'user' })).toHaveLength(1);
   });
 });

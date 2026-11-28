@@ -1,19 +1,31 @@
 /**
- * ASR 建连 prebuffer（规范第 22 节）。
- * 每次讲话创建新 ASR Session；建连期间 PCM 进入 prebuffer，
- * ready 后先补发再实时转发，防止丢句首。
+ * ASR 建连 prebuffer：建连期间到达的音频先缓冲，就绪后按顺序补发，再实时转发。
+ *
+ * 缓冲满时不再"丢最旧的数据"：静默覆盖开头会让首词消失而看起来像识别错。
+ * 这里改为显式溢出——保留已缓冲的开头并失败上抛；调用方（InputTurn）持有该回合
+ * 自己的完整音频，可以按明确边界重开一条识别流接续。
  */
-import type { AsrStream, AsrStreamHandlers, StreamAsrOptions, StreamAsrProvider } from '@siren/contracts';
+import { ProviderError, type AsrStream, type AsrStreamHandlers, type StreamAsrOptions, type StreamAsrProvider } from '@siren/contracts';
+
+export class AsrPrebufferOverflowError extends ProviderError {
+  constructor(provider: string, bufferedBytes: number) {
+    super('asr_failed', provider, `asr prebuffer overflow (${bufferedBytes} bytes)`, undefined);
+    this.name = 'AsrPrebufferOverflowError';
+  }
+}
 
 export class PrebufferedAsrSession implements AsrStream {
   private pending: Buffer[] = [];
   private pendingBytes = 0;
   private session: AsrStream | null = null;
   private sessionError: unknown = null;
+  private overflowed = false;
   private aborted = false;
   private readyPromise: Promise<void> | null = null;
   /** 已喂入本会话的总 PCM 字节数（含 pre-buffer 部分）——空转写诊断用 */
   private fedBytesTotal = 0;
+  /** 已真正交给 provider 流的字节数 */
+  private sentBytesTotal = 0;
 
   constructor(
     private readonly provider: StreamAsrProvider,
@@ -30,15 +42,15 @@ export class PrebufferedAsrSession implements AsrStream {
     this.readyPromise = (async () => {
       try {
         const session = await this.provider.createStream(this.options, {
-          onPartial: (text) => this.handlers.onPartial?.(text),
+          onResult: (update) => this.handlers.onResult?.(update),
           onError: (error) => {
             this.sessionError = this.sessionError ?? error;
             this.handlers.onError?.(error);
           }
         });
         if (this.aborted) {
-          // F09：建连途中被 abort——迟到的 ASR 连接立即关闭并丢弃，
-          // 否则它会保持打开并继续回吐已取消轮次的 partial
+          // 建连途中被 abort——迟到的 ASR 连接立即关闭并丢弃，否则它会保持打开
+          // 并继续回吐已取消回合的 partial
           try {
             session.abort();
           } catch {
@@ -65,9 +77,17 @@ export class PrebufferedAsrSession implements AsrStream {
     return this.fedBytesTotal;
   }
 
-  /** 已缓冲且尚未发送的字节数（测试用） */
+  get sentBytes(): number {
+    return this.sentBytesTotal;
+  }
+
+  /** 已缓冲且尚未发送的字节数 */
   get bufferedBytes(): number {
     return this.pendingBytes;
+  }
+
+  get didOverflow(): boolean {
+    return this.overflowed;
   }
 
   feed(pcm: Buffer): void {
@@ -75,47 +95,51 @@ export class PrebufferedAsrSession implements AsrStream {
     this.fedBytesTotal += pcm.length;
     if (this.session) {
       this.session.feed(pcm);
+      this.sentBytesTotal += pcm.length;
       return;
     }
-    if (this.sessionError) return; // 建连失败：丢弃，等待 end() 报错
-    // 容量保护：超限时丢最旧的数据（保留最新语音）
-    while (this.pendingBytes + pcm.length > this.maxBufferBytes && this.pending.length > 0) {
-      const dropped = this.pending.shift();
-      this.pendingBytes -= dropped ? dropped.length : 0;
+    if (this.sessionError || this.overflowed) return; // 建连失败/已溢出：等待 end() 报错
+    if (this.pendingBytes + pcm.length > this.maxBufferBytes) {
+      this.overflowed = true;
+      return;
     }
-    if (this.pendingBytes + pcm.length <= this.maxBufferBytes) {
-      this.pending.push(pcm);
-      this.pendingBytes += pcm.length;
-    }
+    this.pending.push(pcm);
+    this.pendingBytes += pcm.length;
   }
 
   async ready(): Promise<void> {
     await this.connect();
   }
 
-  /** 建连完成后补发缓冲的 PCM（保证句首不丢） */
+  /** 建连完成后补发缓冲的 PCM（保证句头不丢） */
   private flushPrebuffer(): void {
     const session = this.session;
     if (!session) return;
     const pending = this.pending;
     this.pending = [];
+    const bytes = this.pendingBytes;
     this.pendingBytes = 0;
     for (const chunk of pending) {
       session.feed(chunk);
     }
+    this.sentBytesTotal += bytes;
   }
 
-  async end(): Promise<{ text: string; language: string; durationMs: number }> {
-    // 建连就绪限时：防止 connect 永不落定导致上层宽限赛跑拿到空 partial 而"静默空转写"。
-    // S1011-004：所有失败路径先终态化（abort）——迟到落定的建连按 F09 立即丢弃，
-    // 不得接管会话成为无人收尾的孤儿连接
+  async end(): Promise<import('@siren/contracts').TranscriptResult> {
+    // 建连就绪限时：防止 connect 永不落定导致上层拿不到任何明确结果。
+    // 所有失败路径先终态化（abort）——迟到落定的建连立即丢弃，不得接管会话成为孤儿连接
     const timeout = new Promise<'timeout'>((resolve) => {
-      setTimeout(() => resolve('timeout'), this.readyTimeoutMs);
+      setTimeout(() => resolve('timeout'), this.readyTimeoutMs).unref?.();
     });
     const ready = await Promise.race([this.ready().then(() => 'ready' as const), timeout]);
     if (ready === 'timeout' && !this.session) {
       this.abort();
-      throw new Error(`asr connect not ready within ${this.readyTimeoutMs}ms`);
+      throw new ProviderError('provider_timeout', 'asr', `asr connect not ready within ${this.readyTimeoutMs}ms`);
+    }
+    if (this.overflowed) {
+      const error = new AsrPrebufferOverflowError('asr', this.fedBytesTotal);
+      this.abort();
+      throw error;
     }
     if (this.sessionError) {
       this.abort();
@@ -123,7 +147,7 @@ export class PrebufferedAsrSession implements AsrStream {
     }
     if (!this.session) {
       this.abort();
-      throw new Error('asr session unavailable');
+      throw new ProviderError('asr_failed', 'asr', 'asr session unavailable');
     }
     return this.session.end();
   }

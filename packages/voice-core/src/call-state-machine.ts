@@ -1,45 +1,45 @@
 /**
- * Call 状态机（规范第 19 节）。
- * 禁止用松散 boolean 替代；所有状态迁移必须走这里。
+ * 通话生命周期状态机（协议 v3）。
+ *
+ * 这里只管**整通电话**的生死；用户回合、模型执行、输出计划、播放各有自己的状态，
+ * 不再由一个 listening/speaking 枚举推导所有资源是否应该工作。
+ * 所有生命周期迁移必须走这里。
  */
-import type { CallState } from '@siren/contracts';
+import type { CallLifecycle } from '@siren/contracts';
 
-const TRANSITIONS: Record<CallState, readonly CallState[]> = {
-  idle: ['listening', 'ended', 'error'],
-  listening: ['ending', 'ended', 'error'],
-  ending: ['thinking', 'listening', 'ended', 'error'],
-  thinking: ['speaking', 'listening', 'ended', 'error'],
-  speaking: ['interrupting', 'listening', 'ended', 'error'],
-  interrupting: ['listening', 'ended', 'error'],
+const TRANSITIONS: Record<CallLifecycle, readonly CallLifecycle[]> = {
+  idle: ['active', 'ending', 'ended', 'error'],
+  active: ['ending', 'ended', 'error'],
+  ending: ['active', 'ended', 'error'],
   ended: [],
   error: ['ended']
 };
 
 export class InvalidTransitionError extends Error {
-  constructor(from: CallState, to: CallState) {
-    super(`illegal call state transition: ${from} -> ${to}`);
+  constructor(from: CallLifecycle, to: CallLifecycle) {
+    super(`illegal call lifecycle transition: ${from} -> ${to}`);
     this.name = 'InvalidTransitionError';
   }
 }
 
 export class CallStateMachine {
-  private current: CallState = 'idle';
+  private current: CallLifecycle = 'idle';
 
-  constructor(private readonly onTransition?: (from: CallState, to: CallState, at: number) => void) {}
+  constructor(private readonly onTransition?: (from: CallLifecycle, to: CallLifecycle, at: number) => void) {}
 
-  get state(): CallState {
+  get state(): CallLifecycle {
     return this.current;
   }
 
-  is(...states: CallState[]): boolean {
+  is(...states: CallLifecycle[]): boolean {
     return states.includes(this.current);
   }
 
-  can(next: CallState): boolean {
+  can(next: CallLifecycle): boolean {
     return TRANSITIONS[this.current].includes(next);
   }
 
-  transition(next: CallState, at: number = Date.now()): void {
+  transition(next: CallLifecycle, at: number = Date.now()): void {
     if (!this.can(next)) {
       throw new InvalidTransitionError(this.current, next);
     }
@@ -48,7 +48,7 @@ export class CallStateMachine {
     this.onTransition?.(from, next, at);
   }
 
-  /** 内部通道断开等终态清理：允许从任意状态进入 ended */
+  /** 连接断开、服务关停、媒体故障等终态清理：允许从任意非终态进入 ended */
   forceEnded(at: number = Date.now()): void {
     const from = this.current;
     if (from === 'ended') return;

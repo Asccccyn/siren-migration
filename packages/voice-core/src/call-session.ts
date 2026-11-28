@@ -1,32 +1,43 @@
 /**
- * CallSession：实时通话的单会话编排器（规范第 15/19/20/22/23 节）。
+ * CallSession（协议 v3）：实时通话的协议入口与各状态维度的协调者。
  *
- * 职责（音频生产在 reply-pipeline.ts，落库在 call-recorder.ts）：
- * - WebSocket 消息/二进制帧 -> 状态机驱动
- * - ASR 建连 prebuffer（不丢句首）与 final/partial 采纳
- * - Barge-in：abort 真正取消 LLM / TTS / PCM 队列，保留已下发前缀与独立的播放证据
- * - 协议帧组装与背压保护（背压超限走幂等 finalize，禁止 zombie session，P0-6）
+ * 这里不再用 listening/speaking 一个枚举推导所有资源；职责分别落在：
+ * - CaptureGuard：采集保护（已采到的声音先保住）
+ * - InputTurn + HandoffController：用户回合与唯一交棒判定
+ * - OutputEngine：模型流读取、输出计划、合成调度、播放投影
+ * - CallEventNotifier：通话事件（接通/结束/拒接/未接）到宿主
+ * - ProactiveGate：通话内主动发言机会
+ * - EnvironmentObserver：环境观察的来源窗口与生命周期
+ * 本类只做：消息分发、维度间的协调、生命周期收口、协议帧组装与背压保护。
  */
 import { randomUUID } from 'node:crypto';
 import type {
-  CallState,
-  ClientPlaybackProgress,
+  CallEvent,
+  ClientWsCapabilities,
   ClientWsMessage,
+  InputState,
+  ModelExecState,
   RealtimeVoiceProvider,
   ServerWsMessage,
   VoiceProfile,
   WsAudioContract
 } from '@siren/contracts';
 import { WS_PROTOCOL_VERSION, WS_CLOSE_CODES } from '@siren/contracts';
-import type { CoreBridge, CoreInterruption } from '@siren/core-bridge';
+import type { CoreBridge, CoreCallTrigger } from '@siren/core-bridge';
 import type { CallSessionsRepository, CallTurnsRepository } from '@siren/storage';
-import { LatencyTracker, errorFields, type Logger } from '@siren/telemetry';
+import { errorFields, type Logger } from '@siren/telemetry';
 import type { SirenConfig } from './config.ts';
 import { CallStateMachine } from './call-state-machine.ts';
-import { adoptTranscript, createAsrSession } from './utterance-intake.ts';
-import { ReplyPipeline, newOutputStreamId, type ActiveTurn } from './reply-pipeline.ts';
-import { CallTurnRecorder, type TurnOutcome } from './call-recorder.ts';
-import { resolveStyle } from './emotion.ts';
+import { CallEventNotifier } from './call-events.ts';
+import { CallTurnRecorder, newTurnRecord, type TurnOutcome, type TurnRecord } from './call-recorder.ts';
+import { CaptureGuard } from './capture-guard.ts';
+import { EnvironmentObserver } from './environment-observer.ts';
+import type { HandoffController } from './handoff-controller.ts';
+import { InputTurn, type InputOutcome } from './input-turn.ts';
+import { OutputEngine } from './output-engine.ts';
+import { detectOutputIntent } from './output-intent.ts';
+import type { ResponsePlan } from './output-plan.ts';
+import { ProactiveGate } from './proactive-gate.ts';
 import type { FillerManager } from './filler-manager.ts';
 
 export interface CallSessionDeps {
@@ -35,13 +46,19 @@ export interface CallSessionDeps {
   callId: string;
   conversationId: string | null;
   profile: VoiceProfile;
-  /** P1-1：Realtime Provider 边界（cascade 组合 ASR + TTS 与采样率契约） */
   voice: RealtimeVoiceProvider;
   core: CoreBridge;
+  /** 本通话片段的合成入口（经统一 TTS 调度与推理槽） */
+  synthesize: (callId: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<void>) => Promise<void>;
   fillers: FillerManager;
+  handoff: HandoffController;
+  hotwords?: string[];
   turnsRepo?: CallTurnsRepository;
   sessionsRepo?: CallSessionsRepository;
-  /** 2026-10-24 协议②：用户原声资产化（可选——未装配=该通话轮不带 audio_ref，不阻断通话） */
+  events?: CallEventNotifier | null;
+  environment?: EnvironmentObserver | null;
+  /** 请求宿主取消一次尚未执行的机会话轮；返回 true=已取消 */
+  cancelOpportunity?: (opportunityId: string) => Promise<boolean>;
   userAudio?: {
     assetsRepo: import('@siren/storage').VoiceAssetsRepository;
     store: { put(key: string, bytes: Buffer, contentType: string): Promise<unknown>; delete?(key: string): Promise<void> };
@@ -52,68 +69,88 @@ export interface CallSessionDeps {
   onDestroyed?: (session: CallSession) => void;
 }
 
+interface TriggeredTurn {
+  opportunityId: string;
+  eventId: string | null;
+  estTurnId: string | null;
+}
+
 export class CallSession {
   readonly stateMachine: CallStateMachine;
   private readonly log: Logger;
   private readonly recorder: CallTurnRecorder;
-  private readonly pipeline: ReplyPipeline;
+  private readonly guard: CaptureGuard;
+  private readonly output: OutputEngine;
+  private readonly proactive: ProactiveGate;
   private readonly pendingWork = new Set<Promise<unknown>>();
+  private readonly knownInputIds = new Set<string>();
+  private readonly triggeredTurns = new Map<string, TriggeredTurn>();
+  private readonly committedRecords = new Map<string, TurnRecord>();
   private turnIndex = 0;
-  private turn: ActiveTurn | null = null;
+  private input: InputTurn | null = null;
+  private inputRecord: TurnRecord | null = null;
+  private lastInputState: InputState | null = null;
+  private lastDraftRevision = -1;
   private closing = false;
   private closed = false;
-  private lastPartialText = '';
-  /** 客户端 ready 时上报的 playback_drain 能力（协议 v2） */
-  private clientDrainCapable = false;
-  private voiceInterruptCapable = false;
-  private readonly knownInputIds = new Set<string>();
-  private lastInputId: string | undefined;
-  private pendingInterruption: CoreInterruption | undefined;
-  /** A11 柔性挂断（2026-10-24）：模型结束意图——等最后正文真实 drain（或兜底 unknown）→
-   *  linger 计时（默认 15s 试验值）→ 期间无新有效输入才真正结束；新输入取消；用户挂断不受限。
-   *  唯一计时器带 generation，teardown 清理。 */
+  private muted = false;
+  private outputReady = false;
+  private connectedEventId: string | null = null;
+  private mediaReadyTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A11 柔性挂断：模型结束意图——等应播内容真实收口→linger→期间无新有效输入才结束 */
   private hangupRequest: { lingerMs: number; generation: number } | null = null;
   private hangupGeneration = 0;
   private hangupTimer: ReturnType<typeof setTimeout> | null = null;
-
-  /** 等待客户端 playback_drained ACK 的输出流（P0-4） */
-  private pendingDrain: { streamId: string; timer: NodeJS.Timeout; sentAt: number; settle: (drained: boolean) => void } | null = null;
 
   constructor(private readonly deps: CallSessionDeps) {
     this.log = deps.logger.child({ call_id: deps.callId, conversation_id: deps.conversationId });
     this.stateMachine = new CallStateMachine((from, to, at) => {
       this.log.info('call_state', { from, to, at });
     });
-    this.recorder = new CallTurnRecorder(deps.turnsRepo, this.log, deps.userAudio ? {
-      ...deps.userAudio, callId: deps.callId, conversationId: deps.conversationId, profile: deps.profile,
-    } : undefined);
-    this.pipeline = new ReplyPipeline(
-      {
-        config: deps.config,
-        logger: deps.logger,
-        callId: deps.callId,
-        conversationId: deps.conversationId,
-        profile: deps.profile,
-        tts: deps.voice.tts,
-        core: deps.core,
-        fillers: deps.fillers,
-        fillerDelayMs: deps.config.fillerDelayMs
-      },
-      {
-        sendJson: (message, turn) => {
-          if (this.turn === turn && !turn.aborted) this.sendJson(message, turn);
+    const { realtime } = deps.config;
+    this.recorder = new CallTurnRecorder(deps.turnsRepo, this.log, deps.userAudio
+      ? { ...deps.userAudio, callId: deps.callId, conversationId: deps.conversationId, profile: deps.profile, modelRevision: deps.config.localTts.modelRevision || null }
+      : undefined);
+    this.guard = new CaptureGuard(deps.voice.inputSampleRate, realtime.capturePreRollMs);
+    this.output = new OutputEngine({
+      callId: deps.callId,
+      conversationId: deps.conversationId,
+      profile: deps.profile,
+      tts: deps.voice.tts,
+      core: deps.core,
+      synthesize: deps.synthesize,
+      fillers: deps.fillers,
+      fillerDelayMs: deps.config.fillerDelayMs,
+      realtime,
+      logger: deps.logger,
+      port: {
+        sendJson: (message) => this.sendJson(message),
+        sendPcm: (header, audio) => this.sendPcm(header, audio),
+        userInputOpen: () => this.userInputOpen(),
+        onModelState: (state, responseId) => this.onModelState(state, responseId),
+        onQueueMaybeEmpty: () => this.onOutputMaybeEmpty(),
+        onAdmitted: (turnId, estTurnId) => {
+          const triggered = this.triggeredTurns.get(turnId);
+          if (triggered) triggered.estTurnId = estTurnId;
         },
-        sendRaw: (frame, turn) => {
-          return this.turn === turn && !turn.aborted ? this.sendRaw(frame) : false;
+        onResponseSynthesized: (plan) => {
+          // 回复音频是生成侧事实：合成收口即留档，不等客户端的播放回执
+          void this.own(this.recorder.archiveReply(plan, this.output.replyFrames, this.deps.voice.outputSampleRate, plan.text));
         },
-        onFirstAudio: (turn) => {
-          if (this.turn === turn && !turn.aborted) this.enterSpeaking();
-        }
+        onResponseSettled: (plan) => this.onResponseSettled(plan)
       }
-    );
+    });
+    this.proactive = new ProactiveGate(realtime.proactiveIdleMs);
+    this.proactive.onOpportunity = (opportunityId) => this.startTriggeredTurn('proactive_opportunity', opportunityId, null);
     void this.deps.fillers.preload();
     this.deps.sessionsRepo?.markStarted(deps.callId, Date.now());
-    this.log.info('call_started', { voice_profile: deps.profile.id });
+    this.mediaReadyTimer = setTimeout(() => {
+      this.log.warn('media_ready_timeout', {});
+      this.sendJson({ t: 'error', code: 'media_not_ready', message: '麦克风或音频未能就绪，通话结束' });
+      this.destroy('media_failed', { code: 1000, reason: 'media not ready' });
+    }, deps.config.mediaReadyTimeoutMs);
+    this.mediaReadyTimer.unref?.();
+    this.log.info('call_started', { voice_profile: deps.profile.id, handoff_degraded: deps.handoff.degraded });
   }
 
   get callId(): string {
@@ -125,12 +162,17 @@ export class CallSession {
     return this.deps.conversationId;
   }
 
-  get state(): CallState {
+  get state() {
     return this.stateMachine.state;
   }
 
   get destroyed(): boolean {
     return this.closed;
+  }
+
+  /** 本通话是否有未结算的模型执行/音频（A11 软结束与对账用） */
+  get hasUnsettledWork(): boolean {
+    return this.output.modelBusy || this.output.hasUnsettledAudio;
   }
 
   // -------------------------------------------------------------------------
@@ -143,20 +185,35 @@ export class CallSession {
       case 'ready':
         this.handleReady(message.protocol, message.capabilities);
         break;
-      case 'start':
-        this.handleStart(message.input_id);
+      case 'capture':
+        this.handleCapture(message);
         break;
-      case 'end':
-        if (this.matchesInput(message.input_id)) this.own(this.handleEnd());
+      case 'media_ready':
+        this.handleMediaReady(message);
         break;
-      case 'abort':
-        if (this.matchesInput(message.input_id)) this.handleAbort(message.playback);
+      case 'input_start':
+        this.handleInputStart(message.input_id, message.onset_pos);
         break;
-      case 'interrupt':
-        this.handleInterrupt(message);
+      case 'voice':
+        if (this.input && message.input_id === this.input.inputId) this.input.onVoice(message.voiced, message.pos, Date.now());
+        break;
+      case 'mute':
+        this.setMuted(message.muted, message.pos);
+        break;
+      case 'playback':
+        this.deps.environment?.onPlaybackState(message.state === 'playing');
+        break;
+      case 'playback_progress':
+        this.output.onPlaybackProgress(message);
         break;
       case 'playback_drained':
-        this.handlePlaybackDrained(message.stream_id);
+        this.output.onPlaybackDrained(message);
+        break;
+      case 'playback_failed':
+        this.output.onPlaybackFailed(message);
+        break;
+      case 'hangup':
+        this.destroy('user_hangup', { code: 1000, reason: 'user hangup' });
         break;
       case 'ping':
         this.sendJson({ t: 'pong' });
@@ -164,101 +221,63 @@ export class CallSession {
     }
   }
 
+  /** 上行二进制帧：通话期间持续到达（char播放期间也到达） */
   handleBinary(pcm: Buffer): void {
-    if (this.closed || this.closing || pcm.length === 0) return;
-    const turn = this.turn;
-    if (!turn || !this.stateMachine.is('listening')) return;
-    // S1011-025：单轮音频预算——超限取消本轮（provider 不再消费），防失控计费
-    turn.audioBytes += pcm.length;
-    if (turn.audioBytes > this.deps.config.maxTurnAudioBytes) {
-      this.log.warn('turn_audio_budget_exceeded', {
-        turn_index: turn.index,
-        audio_bytes: turn.audioBytes,
-        limit: this.deps.config.maxTurnAudioBytes
-      });
-      this.sendJson({ t: 'error', code: 'audio_budget_exceeded', message: '本轮语音过长，已停止识别' });
-      turn.asr.abort();
-      this.abortTurn('audio_budget');
-      this.backToListening();
-      return;
-    }
-    turn.pcmChunks.push(pcm); // 协议②：原声留档（与 audioBytes 同限；超限整轮已在上方终止）
-    turn.asr.feed(pcm);
+    if (this.closed || this.closing || !this.guard.hasCapture) return;
+    const range = this.guard.append(pcm);
+    this.deps.environment?.onAudio(pcm, range);
+    if (this.input) this.input.onAudio(pcm, range);
   }
 
-  /** 连接关闭/服务停止/背压超限：幂等 finalize（P0-6）。cleanup 完成前
-   * 不置 terminal flag，保证 abort/落库/token 吊销/注册表移除一定发生 */
-  /** A11（2026-10-24）：模型提出挂断——立即回执（本方法同步返回，不等整通结束，防
-   *  Siren↔est 互等死锁）；真正的结束等最后正文 drain 后 linger 到期，且新输入可取消。 */
+  /** A11：模型提出挂断——立即回执；真正结束等应播内容收口后 linger，期间她开口则取消。 */
   requestHangup(lingerMs?: number): { accepted: boolean; state: string } {
     if (this.closed || this.closing) return { accepted: false, state: 'ended' };
     const linger = lingerMs ?? this.deps.config.hangupLingerMs ?? 15_000;
     this.hangupRequest = { lingerMs: linger, generation: ++this.hangupGeneration };
     this.sendJson({ t: 'notice', code: 'hangup_pending', message: `他想挂电话了：等这段说完（约 ${Math.round(linger / 1000)} 秒内不开口就结束），你要是想再说就开口。` });
     this.log.info('hangup_requested', { linger_ms: linger, state: this.state });
-    // 已回 listening（无在途正文）→ 立即进入 linger；speaking/ending → 挂起，
-    // 由 drain settle 之后的 maybeStartHangupLinger 接管（兜底超时也是 settle）
-    if (this.stateMachine.is('listening') && !this.pendingDrain) this.startHangupLinger();
+    if (this.stateMachine.is('active')) {
+      this.stateMachine.transition('ending');
+      this.sendJson({ t: 'state', state: 'ending' });
+    }
+    this.updateProactive();
+    this.maybeStartHangupLinger();
     return { accepted: true, state: this.state };
   }
 
-  /** 新用户输入取消柔性挂断（合同：新的人声取消 linger；噪声不无限续命由 VAD 层负责） */
-  private cancelHangup(reason: string): void {
-    if (!this.hangupRequest) return;
-    this.hangupRequest = null;
-    if (this.hangupTimer) { clearTimeout(this.hangupTimer); this.hangupTimer = null; }
-    this.log.info('hangup_cancelled', { reason, generation: this.hangupGeneration });
-  }
-
-  private maybeStartHangupLinger(playbackConfirmed = false): void {
-    if (!this.hangupRequest || this.hangupTimer || this.pendingDrain) return;
-    this.startHangupLinger(playbackConfirmed);
-  }
-
-  /** playbackConfirmed：本轮正文收到客户端 playback_drained ACK。超时兜底/客户端不支持 drain/
-   *  无在途正文都不是播完证据——提示只说等待时限，不声称"已播完"。 */
-  private startHangupLinger(playbackConfirmed = false): void {
-    const req = this.hangupRequest;
-    if (!req || this.hangupTimer) return;
-    const gen = req.generation;
-    // linger 不是媒体状态（窗口内仍是 listening 可收新输入）：用 notice 告知等待窗口，
-    // 不动状态机——同一事实（能否接收输入）唯一权威是 listening 态
-    const wait = `${Math.round(req.lingerMs / 1000)} 秒内不开口就挂断。`;
-    this.sendJson({ t: 'notice', code: 'hangup_linger', message: playbackConfirmed ? `正文已播完，${wait}` : wait });
-    this.hangupTimer = setTimeout(() => {
-      this.hangupTimer = null;
-      // generation 校验：旧计时器不能结束新一通/新一轮意图
-      if (!this.hangupRequest || this.hangupRequest.generation !== gen) return;
-      this.hangupRequest = null;
-      this.log.info('call_hangup_linger_elapsed', { generation: gen });
-      this.destroy('model_hangup', { code: 1000, reason: 'linger elapsed without new speech' });
-    }, req.lingerMs);
-    this.hangupTimer.unref?.();
-  }
-
+  /** 用户挂断/媒体故障/关停：真正收口，幂等。 */
   destroy(reason = 'closed', closeInfo?: { code: number; reason: string }): void {
     if (this.closed || this.closing) return;
     this.closing = true;
     try {
-      const turn = this.turn;
-      this.abortTurn(`destroy:${reason}`);
-      this.clearPendingDrain('destroy');
+      if (this.mediaReadyTimer) { clearTimeout(this.mediaReadyTimer); this.mediaReadyTimer = null; }
       if (this.hangupTimer) { clearTimeout(this.hangupTimer); this.hangupTimer = null; }
       this.hangupRequest = null;
-      if (turn && !turn.written) {
-        // F10：销毁（断线/背压/关停）不丢当前轮——已识别/已产出内容的轮次幂等落库；
-        // ending 阶段仅有 partial 时也保留（文字不丢），outcome 记 interrupted
-        turn.userText = turn.userText || this.lastPartialText;
-        this.writeTurn(turn, 'interrupted');
+      this.proactive.destroy();
+      this.cancelTriggeredTurns();
+      // 未提交的用户回合：已识别/已产出内容的回合如实落库（不丢文字）
+      if (this.inputRecord && !this.inputRecord.written) {
+        // 未提交的回合：已识别出的草稿文字不丢（不冒充已提交的原话）
+        if (!this.inputRecord.userText) this.inputRecord.userText = this.inputRecord.draftText;
+        this.writeTurn(this.inputRecord, 'interrupted');
+        void this.ensureUserAudio(this.inputRecord);
       }
-      if (turn) void this.ensureUserAudio(turn);
+      this.input?.destroy();
+      this.input = null;
+      this.deps.environment?.shutdown();
+      this.own(this.output.shutdown().then(() => {
+        // 回复还没开始就挂断的已提交话轮：用户原话仍要留档（interrupted），不能随连接消失
+        for (const record of this.committedRecords.values()) {
+          if (!record.written) this.writeTurn(record, 'interrupted');
+        }
+        this.committedRecords.clear();
+      }));
       this.stateMachine.forceEnded();
-      this.deps.sessionsRepo?.markEnded(this.deps.callId, Date.now(), 'ended');
+      this.deps.sessionsRepo?.markEnded(this.deps.callId, Date.now(), reason === 'media_failed' || reason === 'backpressure_overflow' ? 'error' : 'ended');
+      this.emitEnded(reason);
       this.log.info('call_ended', { reason });
       this.deps.onDestroyed?.(this);
-      if (closeInfo) {
-        this.deps.close(closeInfo.code, closeInfo.reason);
-      }
+      if (closeInfo) this.deps.close(closeInfo.code, closeInfo.reason);
     } finally {
       this.closing = false;
       this.closed = true;
@@ -266,61 +285,17 @@ export class CallSession {
   }
 
   // -------------------------------------------------------------------------
-  // 用户开始说话
+  // 媒体就绪与生命周期
   // -------------------------------------------------------------------------
 
-  private inputError(code: string, message: string, inputId?: string): void {
-    this.sendJson({ t: 'error', code, message, ...(inputId ? { input_id: inputId } : {}) });
-  }
-
-  /** Legacy peers retain manual controls; negotiated peers must target a turn. */
-  private matchesInput(inputId?: string): boolean {
-    if (!this.voiceInterruptCapable) return true;
-    if (!inputId) {
-      this.inputError('input_id_required', 'this operation requires input_id');
-      return false;
-    }
-    // Replayed end/abort for a retired input is a no-op, never a new-turn abort.
-    return this.turn?.inputId === inputId;
-  }
-
-  private handleInterrupt(message: Extract<ClientWsMessage, { t: 'interrupt' }>): void {
-    const nextId = message.new_input_id;
-    if (!this.voiceInterruptCapable) {
-      this.inputError('capability_required', 'negotiate voice_interrupt first', nextId);
+  private handleReady(clientProtocol: number | undefined, _capabilities: Partial<ClientWsCapabilities> | undefined): void {
+    if (clientProtocol !== WS_PROTOCOL_VERSION) {
+      // 旧客户端按旧取消语义接入会破坏续播链：明确拒绝并要求刷新，不悄悄放行
+      this.log.warn('ws_protocol_version_mismatch', { client_protocol: clientProtocol ?? null, server_protocol: WS_PROTOCOL_VERSION });
+      this.sendJson({ t: 'error', code: 'unsupported_protocol', message: `client protocol ${clientProtocol ?? 'unknown'} is not supported; refresh the page` });
+      this.deps.close(WS_CLOSE_CODES.UNSUPPORTED_PROTOCOL, 'unsupported client protocol');
       return;
     }
-    if (nextId === message.target_input_id) {
-      this.inputError('invalid_input_id', 'new and target input must differ', nextId);
-      return;
-    }
-    if (this.turn?.inputId === nextId) {
-      this.sendJson({ t: 'input_started', input_id: nextId });
-      return;
-    }
-    if (this.knownInputIds.has(nextId)) {
-      this.inputError('retired_input', 'input_id cannot be reused', nextId);
-      return;
-    }
-    if (!this.knownInputIds.has(message.target_input_id) ||
-        (this.turn ? this.turn.inputId !== message.target_input_id : this.lastInputId !== message.target_input_id)) {
-      this.inputError('stale_interrupt', 'target is not the active input', nextId);
-      return;
-    }
-    // Retire the old turn synchronously. Provider cleanup is deliberately not
-    // awaited: the new input obtains its own ASR/prebuffer immediately.
-    if (this.turn) this.handleAbort(message.playback);
-    this.handleStart(nextId);
-  }
-
-  /** P1-7：ready 能力协商。只回版本与音频约定，不做复杂 negotiation */
-  private handleReady(clientProtocol: number | undefined, capabilities: unknown): void {
-    // 记录 playback_drain 能力：决定 pcm_end 后是否等待真正播完再回 listening
-    const caps = (capabilities ?? {}) as { playback_drain?: boolean; voice_interrupt?: boolean };
-    this.clientDrainCapable = caps.playback_drain === true;
-    // Once negotiated, an extra ready frame cannot downgrade targeting guards.
-    this.voiceInterruptCapable ||= caps.voice_interrupt === true;
-    // 采样率契约来自 Realtime Provider 边界（P0-7/P1-1），不再假设固定值
     const audio: WsAudioContract = {
       input_rate: this.deps.voice.inputSampleRate,
       output_rate: this.deps.voice.outputSampleRate,
@@ -330,486 +305,431 @@ export class CallSession {
       t: 'ready',
       protocol: WS_PROTOCOL_VERSION,
       audio,
-      capabilities: { voice_interrupt: this.voiceInterruptCapable },
-      // S1011-015：VAD/jitter 服务端配置随 ready 下发，客户端作为默认参数
+      capabilities: { server_handoff: true, segment_playback: true },
       vad: {
-        confirm_ms: this.deps.config.vad.confirmMs,
-        min_speech_ms: this.deps.config.vad.minSpeechMs,
-        end_silence_ms: this.deps.config.vad.endSilenceMs,
-        rms_ratio: this.deps.config.vad.rmsRatio
+        confirm_ms: this.deps.config.realtime.vad.confirmMs,
+        short_burst_ms: this.deps.config.realtime.vad.shortBurstMs,
+        unvoiced_after_ms: this.deps.config.realtime.vad.unvoicedAfterMs
       },
-      jitter_ms: this.deps.config.jitterBufferMs
+      handoff_degraded: this.deps.handoff.degraded
     });
-    if (clientProtocol !== undefined && clientProtocol !== WS_PROTOCOL_VERSION) {
-      this.log.warn('ws_protocol_version_mismatch', {
-        client_protocol: clientProtocol,
-        server_protocol: WS_PROTOCOL_VERSION,
-        client_capabilities: capabilities
-      });
-    }
     this.sendJson({ t: 'state', state: this.state });
   }
 
-  private handleStart(inputId?: string): void {
-    if (this.voiceInterruptCapable) {
-      if (!inputId) {
-        this.inputError('input_id_required', 'start requires input_id');
-        return;
-      }
-      if (this.knownInputIds.has(inputId)) {
-        if (this.turn?.inputId === inputId) this.sendJson({ t: 'input_started', input_id: inputId });
-        else this.inputError('retired_input', 'input_id cannot be reused', inputId);
-        return;
-      }
-    }
-    if (!this.stateMachine.is('idle', 'listening')) {
-      this.inputError('invalid_state', `cannot start in state=${this.state}`, inputId);
+  private handleCapture(message: Extract<ClientWsMessage, { t: 'capture' }>): void {
+    if (message.event === 'started') {
+      this.guard.startCapture(message.capture_id);
       return;
     }
-    if (this.turn && this.voiceInterruptCapable) {
-      this.inputError('input_active', 'use interrupt to replace an active input', inputId);
+    if (message.event === 'gap' && message.to_pos !== undefined) {
+      // 客户端本地丢弃了 [from, to) 的音频（如静音期间不采集）：记为缺口，不补静音冒充完整
+      if (message.to_pos > this.guard.position) this.guard.markGap(message.to_pos);
       return;
     }
-    if (this.turn) {
-      // 上一轮输入未收尾：静默丢弃并重建
-      this.turn.aborted = true;
-      this.turn.asr.abort();
+    // ended / lost：采集停止，当前回合不能再续。与现网挂断语义一致——未提交的转写只落本地
+    // 话轮记录（interrupted），不派发模型；通话按原因收口
+    const reason = message.event === 'lost' ? 'device_lost' : 'client_closed';
+    this.guard.reset();
+    this.destroy(reason, message.event === 'lost' ? { code: WS_CLOSE_CODES.DEVICE_LOST, reason: 'capture device lost' } : undefined);
+  }
+
+  private handleMediaReady(message: Extract<ClientWsMessage, { t: 'media_ready' }>): void {
+    if (!this.guard.hasCapture || this.guard.currentCaptureId !== message.capture_id) {
+      this.sendJson({ t: 'error', code: 'capture_not_started', message: 'media_ready 之前必须先开始采集' });
+      return;
     }
-    this.lastPartialText = '';
-    if (this.stateMachine.state === 'idle') {
-      this.stateMachine.transition('listening');
+    if (this.mediaReadyTimer) { clearTimeout(this.mediaReadyTimer); this.mediaReadyTimer = null; }
+    this.outputReady = message.output === 'ready';
+    if (!this.outputReady) this.log.info('output_blocked', { detail: message.detail ?? null });
+    if (this.stateMachine.is('idle')) this.stateMachine.transition('active');
+    this.sendJson({ t: 'state', state: 'active' });
+    // 接通=媒体与必要会话真正就绪（不是"点击接听"的意图）。事件先入队即返回，由宿主队列调度开场
+    // 宿主按 conversation_id 立册：没有宿主会话上下文的通话如实不产生事件
+    const event = this.deps.conversationId
+      ? this.emitEvent({
+          type: 'connected',
+          call_id: this.deps.callId,
+          conversation_id: this.deps.conversationId,
+          at: new Date().toISOString(),
+          state_version: 1,
+          initiator: 'assistant',
+          output_ready: this.outputReady
+        })
+      : null;
+    this.connectedEventId = event?.event_id ?? null;
+    // 接通开场占用初始静默段的机会（没有宿主会话上下文的通话没有开场机会）
+    this.proactive.markOpeningConsumed();
+    if (this.deps.conversationId) this.startTriggeredTurn('call_opening', `opp_open_${randomUUID().slice(0, 8)}`, this.connectedEventId);
+    this.updateProactive();
+  }
+
+  // -------------------------------------------------------------------------
+  // 用户回合
+  // -------------------------------------------------------------------------
+
+  /** 用户是否有未结束的回合（她在说/在想/等终稿） */
+  private userInputOpen(): boolean {
+    return this.input?.isActive === true;
+  }
+
+  private handleInputStart(inputId: string, onsetPos: number): void {
+    if (this.userInputOpen()) {
+      // 客户端在回合未收口时不应另起 input_start；按"续说"处理并回显当前回合让其重新对齐
+      this.log.warn('input_start_while_open', { input_id: inputId, open_input_id: this.input!.inputId });
+      this.input!.onVoice(true, onsetPos, Date.now());
+      this.sendJson({ t: 'input_opened', input_id: this.input!.inputId });
+      return;
     }
-    this.turnIndex++;
-    const nextInputId = inputId ?? randomUUID();
-    this.knownInputIds.add(nextInputId);
-    this.lastInputId = nextInputId;
-    this.cancelHangup('new_input'); // A11：她又开口了——取消模型挂断的 linger
-    const turn: ActiveTurn = {
-      index: this.turnIndex,
-      turnId: randomUUID(),
-      inputId: nextInputId,
-      interruptedTurn: this.pendingInterruption,
-      outputStreamId: newOutputStreamId(),
-      nextSequence: 0,
-      userText: '',
-      transcriptAdopted: false,
-      replyAudio: [],
-      replyTextComplete: false,
-      sentAudioMs: 0,
-      fillerAudioMs: 0,
-      playback: { basis: 'unknown' },
-      receivedText: '',
-      audioBytes: 0,
-      pcmChunks: [],
-      asrPartials: 0,
-      asr: createAsrSession(
-        { asr: this.deps.voice, profile: this.deps.profile, prebufferMaxBytes: this.deps.config.prebufferMaxBytes },
-        (text) => {
-          // F09：旧 turn 的迟到 partial 不得写入共享 lastPartialText / 转发给客户端
-          if (this.turn !== turn || turn.aborted || this.closed || this.closing) return;
-          turn.asrPartials += 1;
-          this.lastPartialText = text;
-          this.sendJson({ t: 'partial', text });
+    // 软结束的等待窗口（ending）仍然收她的新话轮——她开口即撤销；硬终结后 closed 会挡住一切
+    if (this.knownInputIds.has(inputId) || this.stateMachine.is('ended')) {
+      this.sendJson({ t: 'error', code: 'retired_input', message: 'input_id cannot be reused', input_id: inputId });
+      return;
+    }
+    this.knownInputIds.add(inputId);
+    this.cancelHangup('new_input'); // 她又开口了：取消模型挂断的 linger
+    this.cancelTriggeredTurns(); // 用户先开口：取消尚未执行的机会，优先用户输入
+    const record = newTurnRecord({ index: ++this.turnIndex, inputId, startedAt: Date.now() });
+    const turn: InputTurn = new InputTurn({
+      inputId,
+      callId: this.deps.callId,
+      asr: this.deps.voice,
+      language: this.deps.profile.language,
+      profile: this.deps.profile,
+      logger: this.deps.logger,
+      guard: this.guard,
+      handoff: this.deps.handoff,
+      params: {
+        sampleRate: this.deps.voice.inputSampleRate,
+        onsetLeadInMs: this.deps.config.realtime.onsetLeadInMs,
+        inputMaxAudioBytes: this.deps.config.realtime.inputMaxAudioBytes,
+        prebufferMaxBytes: this.deps.config.prebufferMaxBytes,
+        asr: this.deps.config.realtime.asr,
+        ...(this.deps.hotwords?.length ? { hotwords: this.deps.hotwords } : {})
+      },
+      hooks: {
+        onDraft: (text, revision) => {
+          if (this.input !== turn || revision <= this.lastDraftRevision) return;
+          this.lastDraftRevision = revision;
+          record.draftText = text;
+          this.sendJson({ t: 'draft', input_id: inputId, revision, text });
         },
-        (error) => {
-          this.log.warn('asr_stream_error', errorFields(error));
-        }
-      ),
-      metrics: new LatencyTracker(),
-      startedAt: Date.now(),
-      aborted: false,
-      ttsAbort: new AbortController(),
-      fullText: '',
-      sentText: '',
-      pcmStarted: false,
-      written: false
-    };
-    this.turn = turn;
-    // 立即触发建连：prebuffer 在建连期间累积（规范第 22 节）。
-    // info 级就绪日志（1002 空转写排障）：ready=false 即建连失败/挂起，是关键鉴别信号
-    const connectStartedAt = Date.now();
-    void this.turn.asr
-      .connect()
-      .then(() => {
-        this.log.info('asr_session_ready', {
-          turn_index: turn.index,
-          ms: Date.now() - connectStartedAt,
-          ready: turn.asr.isReady
-        });
-      })
-      .catch(() => undefined);
-    // ACK means this input owns a prebuffer; neither old cleanup nor ASR's
-    // network handshake blocks acceptance of the next utterance.
-    if (this.voiceInterruptCapable) this.sendJson({ t: 'input_started', input_id: nextInputId });
-    this.sendJson({ t: 'state', state: 'listening' });
-    this.log.info('turn_started', { turn_index: this.turnIndex, turn_id: this.turn.turnId });
-  }
-
-  // -------------------------------------------------------------------------
-  // 用户结束说话 -> 等 final -> 进 Core
-  // -------------------------------------------------------------------------
-
-  private async handleEnd(): Promise<void> {
-    const turn = this.turn;
-    if (this.voiceInterruptCapable && turn && !this.stateMachine.is('listening')) return;
-    if (!turn || !this.stateMachine.is('listening')) {
-      this.sendJson({ t: 'error', code: 'invalid_state', message: `cannot end in state=${this.state}` });
-      return;
-    }
-    turn.metrics.mark('speech_end');
-    this.stateMachine.transition('ending');
-    this.sendJson({ t: 'state', state: 'ending' });
-
-    try {
-      const transcript = await this.adoptTranscript(turn);
-      if (transcript === null) return; // 失败已处理 / 已被 abort 接管
-      turn.metrics.mark('asr_final');
-      if (!transcript) {
-        // 空转写不再静默丢弃（实测故障模式：打断后续接轮拿到空 final，用户对黑箱说话）：
-        // 留 warn + fed_bytes/partials 供诊断，客户端给"没听清"提示
-        this.log.warn('asr_empty_transcript', {
-          turn_index: turn.index,
-          fed_bytes: turn.asr.fedBytes,
-          partials: turn.asrPartials
-        });
-        this.sendJson({ t: 'notice', code: 'empty_transcript', message: '没听清，请再说一遍' });
-        // R7（2026-10-23，她 D6 裁定）：空转写轮如实落库 outcome='asr_empty'（中性——
-        // 用户说了话但无文本，此前直接丢弃致失败率分母不可还原）；文本两列为 NULL
-        this.writeTurn(turn, 'asr_empty');
-        this.backToListening();
-        return;
+        onVoiceOff: () => {
+          if (this.input === turn) record.metrics.mark('speech_end');
+        },
+        onState: (state, reason) => {
+          if (this.input !== turn || this.closed) return;
+          if (state !== this.lastInputState) {
+            this.lastInputState = state;
+            this.sendJson({ t: 'input_state', input_id: inputId, state, ...(reason ? { reason } : {}) });
+          }
+          this.updateProactive();
+        },
+        onDone: (outcome) => void this.onInputDone(turn, record, outcome)
       }
-      turn.userText = transcript;
-      turn.transcriptAdopted = true;
-      this.sendJson({ t: 'asr', text: transcript, language: this.deps.profile.language });
-      await this.runReplyPhase(turn);
-    } finally {
-      // 原声留存独立于 ASR 成败；没有采纳 final 时不会产生伪转写。
-      void this.ensureUserAudio(turn);
-    }
-  }
-
-  /**
-   * 采纳识别结果（final 优先 / grace 采用 partial / 失败明确报错）。
-   * 失败或被 abort 接管时返回 null（规范第 23/40 节）。
-   */
-  private async adoptTranscript(turn: ActiveTurn): Promise<string | null> {
-    const outcome = await adoptTranscript(turn.asr, {
-      graceMs: this.deps.config.partialGraceMs,
     });
-    if (outcome.kind === 'error' || outcome.kind === 'timeout') {
-      const timedOut = outcome.kind === 'timeout';
-      // S1011-004：ASR 失败/超时即终态化——迟到建连/会话不得在 turn 释放后接管
-      turn.asr.abort();
-      if (turn.aborted || this.turn !== turn || this.closed) return null; // 已被 abort 接管
-      this.sendJson({
-        t: 'error',
-        code: timedOut ? 'asr_timeout' : 'asr_failed',
-        message: timedOut ? 'speech recognition timed out' : 'speech recognition failed'
-      });
-      this.log.warn('turn_failed', {
-        ...(outcome.kind === 'error' ? errorFields(outcome.error) : {}),
-        stage: 'asr',
-        timeout: timedOut,
-        turn_index: turn.index
-      });
-      this.writeTurn(turn, timedOut ? 'asr_timeout' : 'asr_failed');
-      this.backToListening();
-      return null;
-    }
-    if (turn.aborted || this.turn !== turn || this.closed) return null;
-    return outcome.text;
+    this.input = turn;
+    this.inputRecord = record;
+    this.lastInputState = null;
+    this.lastDraftRevision = -1;
+    turn.start(onsetPos, Date.now());
+    this.sendJson({ t: 'input_opened', input_id: inputId });
+    this.log.info('input_started', { input_id: inputId, onset_pos: onsetPos, turn_index: record.index });
+    this.updateProactive();
   }
 
-  // -------------------------------------------------------------------------
-  // Core -> 切句 -> TTS -> PCM（委托 ReplyPipeline）
-  // -------------------------------------------------------------------------
-
-  private async runReplyPhase(turn: ActiveTurn): Promise<void> {
-    if (turn.aborted || this.turn !== turn) return;
-    await this.ensureUserAudio(turn);
-    // JV-01（联合审计 2026-10-26，P0）：原声落盘是外部 I/O——await 期间可能已
-    // 挂断（destroy→forceEnded）或被新输入打断（旧轮 aborted/换轮回 listening）。
-    // 落盘返回后按事实复核：被取消的旧轮不得再推进状态机（ended→thinking 非法
-    // 迁移会作为 unhandled rejection 使默认 Node 进程退出，同进程全部通话中断）。
-    // 已写入的原声留存策略归业务裁定 D-03，不借修崩溃擅删历史。
-    if (turn.aborted || this.turn !== turn || this.closed) return;
-    this.stateMachine.transition('thinking');
-    if (this.pendingInterruption === turn.interruptedTurn) this.pendingInterruption = undefined;
-    this.sendJson({ t: 'state', state: 'thinking' });
-
-    const result = await this.pipeline.run(turn);
-
-    this.own(this.recorder.archiveReply(turn));
-    if (result.status === 'aborted' || turn.aborted || this.turn !== turn || this.closed) return;
-    if (result.status === 'failed') {
-      // TTS / Core 失败：保留文字，明确降级（规范第 40 节）。
-      // S1011-021：Core 中途失败时已收到的原始文本独立保留并下发（含未成句的半句），
-      // 与已下发正文（sentText）语义分离；仅在统一出口发布 reply。
-      if (result.kind === 'core' && turn.receivedText) {
-        turn.fullText = turn.receivedText;
+  private async onInputDone(turn: InputTurn, record: TurnRecord, outcome: InputOutcome): Promise<void> {
+    if (this.input === turn) {
+      this.input = null;
+      this.inputRecord = null;
+    }
+    record.pcm = outcome.pcm;
+    if (outcome.kind === 'committed') {
+      record.turnId = outcome.turnId;
+      record.userText = outcome.text;
+      record.transcriptAdopted = true;
+      // 提交即登记：落盘期间通话若被挂断，这句已发生的话仍要留档
+      this.committedRecords.set(outcome.turnId, record);
+      record.metrics.mark('asr_final');
+      // 明确舍弃先于释放旧播放：避免刚说"不要继续"又先播出旧尾句
+      const target = this.output.interruptedTarget();
+      const action = detectOutputIntent(outcome.text, { hasInterruptedResponse: target !== null }) === 'discard' ? 'discard' : 'resume';
+      if (action === 'discard' && target) {
+        this.output.discardResponse(target.responseId, 'user_discard');
       }
-      this.log.warn('reply_generation_failed', {
-        ...errorFields(result.error),
-        stage: 'reply',
-        turn_index: turn.index
+      this.sendJson({ t: 'input_committed', input_id: outcome.inputId, turn_id: outcome.turnId, text: outcome.text, action });
+      this.log.info('input_committed', {
+        input_id: outcome.inputId,
+        turn_id: outcome.turnId,
+        text_len: outcome.text.length,
+        action,
+        degraded_asr: outcome.degraded,
+        handoff_degraded: this.deps.handoff.degraded
       });
-      this.sendJson({
-        t: 'error',
-        code: result.kind === 'tts' ? 'tts_failed' : 'core_failed',
-        message:
-          result.kind === 'tts' ? 'voice synthesis failed, text preserved' : 'core reply failed'
-      });
-    }
-
-    if (turn.aborted || this.turn !== turn) return;
-    // 下发完整回复文本（文字永远不丢）
-    if (turn.fullText) {
-      const style = resolveStyle(this.deps.profile);
-      this.sendJson({ t: 'reply', text: turn.fullText, emotion: style.emotion });
-    }
-    if (turn.pcmStarted) {
-      this.sendJson({ t: 'pcm_end', stream_id: turn.outputStreamId });
-    }
-    // drain 门控：pcm_end 只代表服务端发完，客户端还有尾音。v2 客户端等真正
-    // 播完（或超时兜底）才收尾——期间保持 speaking，半双工门控继续吞 VAD
-    let playbackConfirmed = false;
-    if (turn.pcmStarted && this.clientDrainCapable && this.deps.config.playbackDrainTimeoutMs > 0) {
-      const drained = await this.armPendingDrain(turn.outputStreamId);
-      playbackConfirmed = drained;
-      if (turn.aborted || this.turn !== turn) return; // 尾音被打断：interrupted 流程已接管
-      if (!drained) {
-        this.log.debug('playback_drain_fallback_listening', { stream_id: turn.outputStreamId });
-      }
-    }
-    // 终态落库/metrics 在 drain 最终结果之后：被打断时由 handleAbort 写
-    // interrupted 并只发一份 interrupted metrics（不会出现两份矛盾记录）
-    this.finalizeReplyTurn(turn, result.status === 'failed' ? `${result.kind}_failed` : 'completed');
-    if (this.closed || this.closing) return;
-    this.backToListening();
-    this.maybeStartHangupLinger(playbackConfirmed); // A11：正文已 drain（真 ACK 或有界兜底）→ 进入 linger
-  }
-
-  /** Preserve failure at the terminal boundary; a metrics frame is not success. */
-  private finalizeReplyTurn(turn: ActiveTurn, outcome: 'completed' | 'core_failed' | 'tts_failed'): void {
-    this.writeTurn(turn, outcome);
-    turn.metrics.markEnd();
-    const metrics = turn.metrics.compute();
-    this.sendJson({ t: 'metrics', metrics });
-    const fields = {
-      turn_index: turn.index,
-      outcome,
-      ...metrics,
-      user_len: turn.userText.length,
-      assistant_len: turn.fullText.length
-    };
-    if (outcome === 'completed') this.log.info('turn_completed', fields);
-    else this.log.warn('turn_failed', fields);
-  }
-
-  // -------------------------------------------------------------------------
-  // Barge-in（规范第 20 节）
-  // -------------------------------------------------------------------------
-
-  private handleAbort(playback?: ClientPlaybackProgress): void {
-    const interrupted = this.turn;
-    if (interrupted && playback?.stream_id === interrupted.outputStreamId && interrupted.playback.basis !== 'client_drained') {
-      interrupted.playback = { basis: 'client_reported', played_ms: playback.played_ms };
-    }
-    if (interrupted && (interrupted.userText || interrupted.receivedText)) {
-      this.pendingInterruption = {
-        turnId: interrupted.turnId,
-        inputId: interrupted.inputId,
-        outputStreamId: interrupted.outputStreamId,
-        playback: playback?.stream_id === interrupted.outputStreamId
-          ? { basis: 'client_reported', playedMs: playback.played_ms }
-          : { basis: 'unknown' }
-      };
-    }
-    if (this.stateMachine.is('idle', 'listening')) {
-      // 收回未提交的输入：丢弃当前 utterance。
-      // RE-17（2026-10-24 返修）：已接纳的 start 也留唯一终态行（interrupted）——
-      // 上轮两次 start→abort 只落 1 行，接纳分母丢行；落行后取消不消失
-      if (this.turn) {
-        this.turn.aborted = true;
-        this.writeTurn(this.turn, 'interrupted');
-        void this.ensureUserAudio(this.turn);
-      }
-      this.turn?.asr.abort();
-      this.turn = null;
-      this.lastPartialText = '';
-      this.sendJson({ t: 'state', state: this.state });
+      this.proactive.noteUserActivity();
+      this.updateProactive();
+      // 7.7 不可撤销点：此后再来的发言属于下一回合。先落原声（宿主按 audio_ref 取回），
+      // 落盘期间若通话已结束则不再派发模型
+      await this.ensureUserAudio(record);
+      if (this.closed || this.closing) return;
+      this.output.startResponse({ turnId: outcome.turnId, userText: outcome.text, audioRef: record.audioRef ?? undefined, metrics: record.metrics });
       return;
     }
-    if (this.stateMachine.is('ending', 'thinking', 'speaking')) {
-      const turn = this.turn;
-      if (!turn) {
-        this.backToListening();
-        return;
-      }
-      // ENDING may have a real partial but no adopted transcript yet. Preserve
-      // that draft in the interrupted record; do not merge it into the new input
-      // or pretend it was finalized/committed to Core.
-      const inputStatus = turn.userText ? 'adopted' : this.lastPartialText ? 'partial' : 'unrecognized';
-      if (!turn.userText && this.lastPartialText) turn.userText = this.lastPartialText;
-      if (this.stateMachine.is('speaking')) {
-        this.stateMachine.transition('interrupting');
-      }
-      this.abortTurn('user_abort');
-      // 旧输出流永久失效（P0-3）：客户端凭 stream_id 丢弃迟到 chunk，且不再要求 drained
-      this.clearPendingDrain('interrupted');
-      this.sendJson({ t: 'interrupted', stream_id: turn.outputStreamId });
-      // 保留已生成的原文；音频下发与客户端播放事实由独立字段表达。
-      if (turn.fullText) {
-        this.sendJson({ t: 'reply', text: turn.fullText });
-      }
-      turn.metrics.setInterrupted();
-      this.writeTurn(turn, 'interrupted');
-      void this.ensureUserAudio(turn);
-      turn.metrics.markEnd();
-      this.sendJson({ t: 'metrics', metrics: turn.metrics.compute() });
-      this.log.info('turn_interrupted', {
-        turn_index: turn.index,
-        input_status: inputStatus,
-        sent_len: turn.sentText.length,
-        total_len: turn.fullText.length
+    if (outcome.kind === 'cancelled') {
+      // 误触发/无有效发言：只恢复旧播放，不创建空用户消息或新模型调用。
+      // 客户端靠这条 cancelled 状态释放它本地因她起声而暂停的旧播放
+      this.sendJson({ t: 'input_state', input_id: outcome.inputId, state: 'cancelled', reason: outcome.reason });
+      this.writeTurn(record, 'asr_empty');
+      void this.ensureUserAudio(record);
+      this.log.info('input_cancelled', { input_id: outcome.inputId, reason: outcome.reason });
+    } else {
+      const outcomeKind: TurnOutcome = outcome.code === 'asr_timeout' ? 'asr_timeout' : outcome.code === 'audio_budget_exceeded' ? 'interrupted' : 'asr_failed';
+      if (outcomeKind === 'interrupted' && !record.userText) record.userText = record.draftText; // 预算截断前已识别的草稿留档
+      this.writeTurn(record, outcomeKind);
+      void this.ensureUserAudio(record);
+      this.sendJson({
+        t: 'error',
+        code: outcome.code,
+        input_id: outcome.inputId,
+        message: outcome.code === 'audio_budget_exceeded' ? '本轮语音过长，已停止识别' : outcome.code === 'asr_timeout' ? '没听清，请再说一遍' : '没听清，请再说一遍'
       });
-      this.backToListening();
+      this.log.warn('input_failed', { input_id: outcome.inputId, code: outcome.code });
+    }
+    this.updateProactive();
+  }
+
+  private setMuted(muted: boolean, pos: number): void {
+    if (this.muted === muted) return;
+    this.muted = muted;
+    if (muted) {
+      // 静音同时作用于用户输入与环境采集：有话就按已说的交棒，没话就作废；解除静音从新边界开始，
+      // 不补发静音期间的音频
+      this.deps.environment?.setPaused(true);
+      if (this.input) void this.input.finalizeNow().catch(() => undefined);
+    } else {
+      // 客户端采样位置在静音期间继续前进：记为缺口并按客户端位置重新对齐
+      if (pos > this.guard.position) this.guard.markGap(pos);
+      this.deps.environment?.setPaused(false);
+    }
+    this.updateProactive();
+  }
+
+  // -------------------------------------------------------------------------
+  // 回复收口
+  // -------------------------------------------------------------------------
+
+  private onModelState(state: ModelExecState, responseId?: string): void {
+    this.sendJson({ t: 'model_state', state, ...(responseId ? { response_id: responseId } : {}) });
+    this.updateProactive();
+  }
+
+  private onOutputMaybeEmpty(): void {
+    this.updateProactive();
+    this.maybeStartHangupLinger();
+  }
+
+  /** 一条回复的输出终态已确定（正常收口、失败，或通话终结）：用户话轮在此落库 */
+  private onResponseSettled(plan: ResponsePlan): void {
+    const triggered = this.triggeredTurns.get(plan.responseId);
+    if (!triggered) {
+      const record = this.committedRecords.get(plan.responseId);
+      this.committedRecords.delete(plan.responseId);
+      if (record && !record.written) {
+        record.assistantText = plan.text;
+        record.sentAudioMs = sumMs(plan, 'content', this.deps.voice.outputSampleRate);
+        record.fillerAudioMs = sumMs(plan, 'filler', this.deps.voice.outputSampleRate);
+        record.segments = plan.playbackFacts();
+        record.playback = playbackEvidence(plan, this.deps.voice.outputSampleRate);
+        const failedSegment = plan.segments.some((segment) => segment.state === 'failed');
+        // 通话终结（挂断/故障）打断的回复如实记 interrupted；其余按回复自身的收口结果
+        const outcome: TurnOutcome = plan.termination === 'cancelled'
+          ? 'interrupted'
+          : plan.truncated ? 'core_failed' : failedSegment ? 'tts_failed' : 'completed';
+        this.writeTurn(record, outcome);
+        record.metrics.markEnd();
+        this.sendJson({ t: 'metrics', metrics: record.metrics.compute() });
+      }
+    }
+    this.triggeredTurns.delete(plan.responseId);
+    this.recorder.updateSegmentPlayback(this.deps.callId, plan.playbackFacts());
+    this.updateProactive();
+    this.maybeStartHangupLinger();
+  }
+
+  private writeTurn(record: TurnRecord, outcome: TurnOutcome): void {
+    this.recorder.write(this.deps.callId, record, outcome);
+  }
+
+  private ensureUserAudio(record: TurnRecord): Promise<string | null> {
+    if (!record.userAudioSave) {
+      record.userAudioSave = this.own(this.recorder.archiveUser(record, this.deps.voice.inputSampleRate).then((id) => {
+        if (id) record.audioRef = 'siren:' + id;
+        return id;
+      }));
+    }
+    return record.userAudioSave;
+  }
+
+  // -------------------------------------------------------------------------
+  // 程序触发的通话话轮（开场机会 / 主动发言机会）：同一事件入口与输出队列
+  // -------------------------------------------------------------------------
+
+  private startTriggeredTurn(kind: CoreCallTrigger['kind'], opportunityId: string, eventId: string | null): void {
+    if (this.closed || this.closing || this.muted) return;
+    const turnId = `trigger-${opportunityId}`;
+    if (this.triggeredTurns.has(turnId)) return;
+    this.triggeredTurns.set(turnId, { opportunityId, eventId, estTurnId: null });
+    const record = newTurnRecord({ index: ++this.turnIndex, inputId: null, startedAt: Date.now() });
+    const trigger: CoreCallTrigger = { kind, eventId: eventId ?? '', opportunityId };
+    this.output.startResponse({ turnId, userText: '', trigger, metrics: record.metrics });
+    this.log.info('proactive_opportunity', { kind, opportunity_id: opportunityId, turn_id: turnId });
+  }
+
+  /** 用户先开口或通话结束：取消尚未执行的机会话轮（宿主按真实终态回答是否已取消） */
+  private cancelTriggeredTurns(): void {
+    if (!this.deps.cancelOpportunity || this.triggeredTurns.size === 0) return;
+    for (const [turnId, triggered] of [...this.triggeredTurns]) {
+      void this.deps.cancelOpportunity(triggered.opportunityId).then(
+        (cancelled) => {
+          if (cancelled) {
+            this.triggeredTurns.delete(turnId);
+            this.log.info('proactive_opportunity_cancelled', { opportunity_id: triggered.opportunityId });
+          }
+        },
+        (error: unknown) => this.log.warn('opportunity_cancel_failed', errorFields(error))
+      );
     }
   }
 
-  /** 取消 LLM / TTS / PCM：必须真正取消，不是静音（规范第 20 节）。幂等。 */
-  private abortTurn(reason: string): void {
-    const turn = this.turn;
-    if (!turn) return;
-    turn.aborted = true;
-    turn.asr.abort();
-    // 立即终止 TTS provider 上游流（P0-2/P0-9：不是只停止消费）
-    if (!turn.ttsAbort.signal.aborted) turn.ttsAbort.abort();
-    // Generated text is durable even when its sentence has only partly reached
-    // TTS. sentText remains the separate fully-sent prefix; neither is heard text.
-    turn.fullText = turn.receivedText;
-    void this.deps.core.cancel(turn.turnId).catch(() => undefined);
-    this.log.debug('turn_abort', { reason, turn_index: turn.index });
+  private updateProactive(): void {
+    this.proactive.update({
+      callActive: this.stateMachine.is('active') && this.outputReady,
+      userInputOpen: this.userInputOpen(),
+      modelBusy: this.output.modelBusy,
+      outputEmpty: this.output.hasUnsettledAudio === false,
+      muted: this.muted,
+      ending: this.stateMachine.is('ending', 'ended')
+    });
   }
 
-  /** 回 listening：正常结束 speaking->listening 直达；interrupting 只用于真实打断 */
-  private backToListening(): void {
-    this.turn = null;
-    this.lastPartialText = '';
-    if (!this.stateMachine.is('listening')) {
-      this.stateMachine.transition('listening');
+  // -------------------------------------------------------------------------
+  // 软结束（模型主动）
+  // -------------------------------------------------------------------------
+
+  private cancelHangup(reason: string): void {
+    if (!this.hangupRequest) return;
+    this.hangupRequest = null;
+    if (this.hangupTimer) { clearTimeout(this.hangupTimer); this.hangupTimer = null; }
+    if (this.stateMachine.is('ending')) {
+      this.stateMachine.transition('active');
+      this.sendJson({ t: 'state', state: 'active' });
     }
-    if (!this.closed) {
-      this.sendJson({ t: 'state', state: 'listening' });
-    }
+    this.log.info('hangup_cancelled', { reason, generation: this.hangupGeneration });
+  }
+
+  /** 待应播内容真实收口后才进入 linger；用户硬挂断不经过这里 */
+  private maybeStartHangupLinger(): void {
+    if (!this.hangupRequest || this.hangupTimer || this.closed) return;
+    if (this.userInputOpen() || this.output.hasUnsettledAudio) return;
+    const req = this.hangupRequest;
+    const gen = req.generation;
+    this.sendJson({ t: 'notice', code: 'hangup_linger', message: `${Math.round(req.lingerMs / 1000)} 秒内不开口就挂断。` });
+    this.hangupTimer = setTimeout(() => {
+      this.hangupTimer = null;
+      if (!this.hangupRequest || this.hangupRequest.generation !== gen) return;
+      this.hangupRequest = null;
+      this.log.info('call_hangup_linger_elapsed', { generation: gen });
+      this.destroy('model_hangup', { code: 1000, reason: 'linger elapsed without new speech' });
+    }, req.lingerMs);
+    this.hangupTimer.unref?.();
+  }
+
+  // -------------------------------------------------------------------------
+  // 通话事件
+  // -------------------------------------------------------------------------
+
+  private emitEvent(input: Omit<CallEvent, 'event_id'>): CallEvent | null {
+    const events = this.deps.events;
+    if (!events || !events.enabled) return null;
+    return events.emit(input);
+  }
+
+  private emitEnded(reason: string): void {
+    if (!this.deps.conversationId) return; // 宿主立册需要 conversation_id；无上下文通话如实不通知
+    const initiator: CallEvent['initiator'] = reason === 'user_hangup' ? 'user' : reason === 'model_hangup' ? 'assistant' : 'server';
+    this.emitEvent({
+      type: 'ended',
+      call_id: this.deps.callId,
+      conversation_id: this.deps.conversationId,
+      at: new Date().toISOString(),
+      state_version: 2,
+      initiator,
+      reason,
+      had_session: true
+    });
+  }
+
+  /** 环境观察（O 的正式结果的投递投影）→ 宿主上下文映射 */
+  emitEnvironmentObservation(observation: CallEvent['observation']): void {
+    if (!this.deps.conversationId || !observation) return;
+    this.emitEvent({
+      type: 'environment_observation',
+      call_id: this.deps.callId,
+      conversation_id: this.deps.conversationId,
+      at: new Date().toISOString(),
+      state_version: 0,
+      initiator: 'server',
+      observation
+    });
   }
 
   // -------------------------------------------------------------------------
   // 输出
   // -------------------------------------------------------------------------
 
-  /** P0-4：等待 playback_drained ACK，返回是否在超时内收到；
-   * interrupted / destroy / 新流覆盖立即以 false 放行，绝不悬挂 session */
-  private armPendingDrain(streamId: string): Promise<boolean> {
-    this.clearPendingDrain('rearm');
-    const timeoutMs = this.deps.config.playbackDrainTimeoutMs;
-    if (timeoutMs <= 0) return Promise.resolve(false);
-    return new Promise<boolean>((resolve) => {
-      const settle = (drained: boolean): void => {
-        if (!this.pendingDrain || this.pendingDrain.streamId !== streamId) return;
-        clearTimeout(this.pendingDrain.timer);
-        this.pendingDrain = null;
-        resolve(drained);
-      };
-      const timer = setTimeout(() => {
-        this.log.warn('playback_drain_timeout', {
-          stream_id: streamId,
-          waited_ms: timeoutMs
-        });
-        settle(false);
-      }, timeoutMs);
-      timer.unref?.();
-      this.pendingDrain = { streamId, timer, sentAt: Date.now(), settle };
-    });
-  }
-
-  private handlePlaybackDrained(streamId: string): void {
-    const pending = this.pendingDrain;
-    if (!pending || pending.streamId !== streamId) return;
-    this.log.info('playback_drained', {
-      stream_id: streamId,
-      playback_ms: Date.now() - pending.sentAt
-    });
-    if (this.turn?.outputStreamId === streamId) this.turn.playback = { basis: 'client_drained' };
-    pending.settle(true);
-  }
-
-  private clearPendingDrain(reason: string): void {
-    const pending = this.pendingDrain;
-    if (!pending) return;
-    this.log.debug('playback_drain_cleared', { reason, stream_id: pending.streamId });
-    pending.settle(false);
-  }
-
-  private enterSpeaking(): void {
-    if (this.stateMachine.is('thinking')) {
-      this.stateMachine.transition('speaking');
-      this.sendJson({ t: 'state', state: 'speaking' });
-    }
-  }
-
-  private sendRaw(frame: Buffer): boolean {
+  private sendPcm(header: { response_id: string; segment_id: string; sequence: number; attempt_id: string; rate: number; bytes: number }, audio: Buffer): boolean {
     if (this.closed || this.closing) return false;
     if (this.deps.bufferedAmount() > this.deps.config.ws.maxBufferedBytes) {
       this.log.error('ws_backpressure_overflow', { buffered: this.deps.bufferedAmount() });
-      // P0-6：背压超限也必须完整 teardown（abort / 落库 / 吊销 token / 移除注册），
-      // 而不是只关 socket 留下 zombie session
-      this.destroy('backpressure_overflow', {
-        code: WS_CLOSE_CODES.BACKPRESSURE_OVERFLOW,
-        reason: 'backpressure overflow'
-      });
+      // 网络停滞：完整 teardown（取消/落库/吊销 token/移除注册），不留 zombie session
+      this.destroy('backpressure_overflow', { code: WS_CLOSE_CODES.BACKPRESSURE_OVERFLOW, reason: 'backpressure overflow' });
       return false;
     }
-    this.deps.send('binary', frame);
+    this.sendJson({ t: 'pcm', ...header });
+    this.deps.send('binary', audio);
     return true;
   }
 
-  private sendJson(message: ServerWsMessage, turn = this.turn): void {
+  private sendJson(message: ServerWsMessage): void {
     if (this.closed) return;
-    const inputId = turn?.inputId ?? this.lastInputId;
-    this.deps.send(JSON.stringify(
-      this.voiceInterruptCapable && inputId && message.t !== 'ready' && message.t !== 'pong'
-        ? { ...message, input_id: message.input_id ?? inputId }
-        : message
-    ));
-  }
-
-  private ensureUserAudio(turn: ActiveTurn): Promise<string | null> {
-    if (!turn.userAudioSave) {
-      turn.userAudioSave = this.own(this.recorder.archiveUser(turn, this.deps.voice.inputSampleRate).then(id => {
-        if (id) turn.audioRef = 'siren:' + id;
-        return id;
-      }));
-    }
-    return turn.userAudioSave;
+    this.deps.send(JSON.stringify(message));
   }
 
   private own<T>(work: Promise<T>): Promise<T> {
     this.pendingWork.add(work);
     void work.then(
       () => { this.pendingWork.delete(work); },
-      error => { this.pendingWork.delete(work); this.log.warn('call_work_failed', errorFields(error)); },
+      (error) => { this.pendingWork.delete(work); this.log.warn('call_work_failed', errorFields(error)); }
     );
     return work;
   }
 
   async settled(): Promise<void> {
-    // 关闭后不再接纳新输入；结束处理可能继续登记其音频保存任务。
+    // 关闭后不再接纳新输入；结束处理可能继续登记音频保存/TTS 退出任务
     while (this.pendingWork.size > 0) await Promise.allSettled([...this.pendingWork]);
   }
+}
 
-  private writeTurn(turn: ActiveTurn, outcome: TurnOutcome): void {
-    this.recorder.write(this.deps.callId, turn, outcome);
-  }
+function sumMs(plan: ResponsePlan, kind: 'content' | 'filler', sampleRate: number): number {
+  return plan.segments
+    .filter((segment) => segment.kind === kind)
+    .reduce((sum, segment) => sum + (segment.sentSamples / (segment.sampleRate ?? sampleRate)) * 1000, 0);
+}
+
+/** 整轮播放证据（历史口径）；逐片段事实另存 call_segment_playback */
+function playbackEvidence(plan: ResponsePlan, sampleRate: number): TurnRecord['playback'] {
+  const content = plan.segments.filter((segment) => segment.kind === 'content');
+  if (content.length === 0) return { basis: 'unknown' };
+  if (content.every((segment) => segment.playback.state === 'drained')) return { basis: 'client_drained' };
+  const playedMs = content.reduce((sum, segment) => sum + (segment.playback.playedSamples / (segment.sampleRate ?? sampleRate)) * 1000, 0);
+  return playedMs > 0 ? { basis: 'client_reported', played_ms: Math.round(playedMs) } : { basis: 'unknown' };
 }

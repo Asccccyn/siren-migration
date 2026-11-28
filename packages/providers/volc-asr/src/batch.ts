@@ -103,7 +103,15 @@ export class VolcBatchAsrProvider implements BatchAsrProvider {
     return {
       text,
       language: input.language ?? 'zh-CN',
-      durationMs: Math.round(durationMs ?? 0)
+      durationMs: Math.round(durationMs ?? 0),
+      finality: 'final',
+      segments: (result.utterances ?? []).map((utterance, index) => ({
+        key: `u${index}`,
+        text: utterance.text ?? '',
+        definite: true,
+        ...(Number.isFinite(utterance.start_time) ? { startMs: Number(utterance.start_time) } : {}),
+        ...(Number.isFinite(utterance.end_time) ? { endMs: Number(utterance.end_time) } : {})
+      }))
     };
   }
 }

@@ -27,6 +27,9 @@ interface AssetRow {
   object_key: string;
   checksum: string | null;
   completeness: string | null;
+  model_revision: string | null;
+  profile_version: number | null;
+  expression: string | null;
   created_at: number;
 }
 
@@ -52,6 +55,9 @@ function rowToRecord(row: AssetRow, cipher: FieldCipher | null): VoiceAssetRecor
     transcript: open(row.transcript),
     objectKey: row.object_key,
     completeness: (row.completeness === 'partial' ? 'partial' : row.completeness === 'complete' ? 'complete' : undefined),
+    modelRevision: row.model_revision ?? null,
+    profileVersion: row.profile_version ?? null,
+    expression: row.expression ?? null,
     checksum: row.checksum,
     createdAt: row.created_at
   };
@@ -131,15 +137,23 @@ export class VoiceAssetsRepository {
       INSERT INTO voice_assets (
         id, conversation_id, message_id, direction, voice_profile, provider, provider_voice_id,
         audio_format, sample_rate, duration_ms, language, emotion, text, tts_script, transcript,
-        object_key, checksum, completeness, call_id, turn_id, created_at
+        object_key, checksum, completeness, call_id, turn_id, model_revision, profile_version, expression, created_at
       ) VALUES (
         @id, @conversationId, @messageId, @direction, @voiceProfile, @provider, @providerVoiceId,
         @audioFormat, @sampleRate, @durationMs, @language, @emotion, @text, @ttsScript, @transcript,
-        @objectKey, @checksum, @completeness, @callId, @turnId, @createdAt
+        @objectKey, @checksum, @completeness, @callId, @turnId, @modelRevision, @profileVersion, @expression, @createdAt
       )
     `);
     try {
-      stmt.run({ ...stored, completeness: record.completeness ?? null, callId: record.callId ?? null, turnId: record.turnId ?? null });
+      stmt.run({
+        ...stored,
+        completeness: record.completeness ?? null,
+        callId: record.callId ?? null,
+        turnId: record.turnId ?? null,
+        modelRevision: record.modelRevision ?? null,
+        profileVersion: record.profileVersion ?? null,
+        expression: record.expression ?? null
+      });
       return { inserted: true };
     } catch (error) {
       const code = (error as { code?: string }).code;

@@ -1,13 +1,15 @@
 /**
  * ASR 接入加固（1002 通话实测故障回归）：
  * - PrebufferedAsrSession.end()：建连永不落定时按失败上抛（禁止静默空转写）+ fedBytes 计数
- * - CallSession：空转写不再静默——下发 notice"没听清"并回 listening
+ * - CallSession（协议 v3）：空草稿不再静默——回合如实作废（cancelled/no_speech）、不派模型、话轮落库 asr_empty；
+ *   单回合音频预算超限即明确失败
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { PrebufferedAsrSession } from '../packages/voice-core/src/asr-prebuffer.ts';
 import { MockAsrProvider } from '@siren/provider-mock';
-import { buildSessionHarness, testConfig } from './helpers.ts';
-import { CallSessionsRepository, CallTurnsRepository, openDatabase } from '@siren/storage';
+import { destroyRigSessions, framesOf, setup, until } from './v3-helpers.ts';
+
+afterEach(() => destroyRigSessions());
 
 describe('PrebufferedAsrSession：建连超时与喂入计数', () => {
   it('connect 永不落定时 end() 在限时内抛错（不再等宽限赛跑变空文本）', async () => {
@@ -70,67 +72,48 @@ describe('PrebufferedAsrSession：建连超时与喂入计数', () => {
   });
 });
 
-describe('CallSession：空转写可见化', () => {
-  it('ASR final 为空时下发 notice 并回 listening（不再静默丢弃）', async () => {
-    const harness = buildSessionHarness({ asr: new MockAsrProvider({ final: '', finalDelayMs: 5 }) });
-    try {
-      harness.session.handleMessage({ t: 'start' });
-      harness.session.handleBinary(Buffer.alloc(3200, 0));
-      harness.session.handleMessage({ t: 'end' });
-      // finalDelayMs 后 adopt 完成
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      const notices = harness.texts().filter((m) => m.t === 'notice');
-      expect(notices.length).toBe(1);
-      expect(notices[0]?.code).toBe('empty_transcript');
-      const states = harness.texts().filter((m) => m.t === 'state');
-      expect(states.at(-1)?.state).toBe('listening');
-    } finally {
-      harness.session.destroy('test-done');
-    }
+describe('CallSession：空草稿如实作废（不再静默）', () => {
+  it('没有识别出任何文字：回合作废并告知客户端（它据此恢复旧播放），不进模型', async () => {
+    const rig = setup({ asr: new MockAsrProvider({ partials: [], final: '', finalDelayMs: 5 }) });
+    await rig.client.connect();
+    rig.client.startInput('in_empty');
+    rig.client.voice(false);
+    await rig.client.feed(600);
+    await until(() => framesOf(rig.h, 'input_state').some((frame) => frame.state === 'cancelled'), 4000, 'cancelled');
+    const cancelled = framesOf(rig.h, 'input_state').find((frame) => frame.state === 'cancelled')!;
+    expect(cancelled).toMatchObject({ input_id: 'in_empty', reason: 'no_speech' });
+    expect(rig.core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
   });
 
-  it('R7：空转写轮如实落库 outcome=asr_empty（中性；文本两列 NULL，不再丢弃）', async () => {
-    const db = openDatabase(':memory:');
-    db.prepare(`INSERT INTO call_sessions (id, conversation_id, voice_profile, started_at, ended_at,
-      status, asr_provider, tts_provider, created_at)
-      VALUES ('call-test-1', NULL, 'main', NULL, NULL, 'active', NULL, NULL, 0)`).run();
-    const turnsRepo = new CallTurnsRepository(db);
-    const sessionsRepo = new CallSessionsRepository(db);
-    const harness = buildSessionHarness({ asr: new MockAsrProvider({ final: '', finalDelayMs: 5 }), turnsRepo, sessionsRepo });
-    try {
-      harness.session.handleMessage({ t: 'start' });
-      harness.session.handleBinary(Buffer.alloc(3200, 0));
-      harness.session.handleMessage({ t: 'end' });
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      const rows = turnsRepo.listByCall('call-test-1');
-      expect(rows.length).toBe(1); // R7：空转写轮必须落库（此前直接丢弃）
-      expect(rows[0]?.outcome).toBe('asr_empty');
-      expect(rows[0]?.user_text).toBeNull();
-      expect(rows[0]?.assistant_text).toBeNull();
-      expect(rows[0]?.interrupted).toBe(0);
-    } finally {
-      harness.session.destroy('test-done');
-      db.close();
-    }
+  it('R7：空草稿话轮如实落库 outcome=asr_empty（中性；文本两列 NULL，不再丢弃）', async () => {
+    const rig = setup({ asr: new MockAsrProvider({ partials: [], final: '', finalDelayMs: 5 }) });
+    await rig.client.connect();
+    rig.client.startInput('in_empty');
+    rig.client.voice(false);
+    await rig.client.feed(600);
+    await until(() => rig.client.turnRows().length === 1, 4000, 'turn recorded');
+    const row = rig.client.turnRows()[0]!;
+    expect(row.outcome).toBe('asr_empty'); // R7：空草稿话轮必须落库（此前直接丢弃）
+    expect(row.user_text).toBeNull();
+    expect(row.assistant_text).toBeNull();
+    expect(row.interrupted).toBe(0);
   });
 });
 
-describe('S1011-025：单轮音频预算超限即取消', () => {
-  it('超预算帧触发 audio_budget_exceeded 并回 listening，ASR 终态化', async () => {
-    const config = testConfig({ MAX_TURN_AUDIO_MB: '0.01' }); // ~10KB 预算
-    const harness = buildSessionHarness({ config });
-    try {
-      harness.session.handleMessage({ t: 'start' });
-      harness.session.handleBinary(Buffer.alloc(3200, 0));
-      harness.session.handleBinary(Buffer.alloc(3200, 0));
-      harness.session.handleBinary(Buffer.alloc(3200, 0));
-      harness.session.handleBinary(Buffer.alloc(3200, 0)); // 12.8KB > 10KB
-      const errors = harness.texts().filter((m) => m.t === 'error');
-      expect(errors.some((e) => e.code === 'audio_budget_exceeded')).toBe(true);
-      const states = harness.texts().filter((m) => m.t === 'state');
-      expect(states.at(-1)?.state).toBe('listening');
-    } finally {
-      harness.session.destroy('test');
-    }
+describe('单回合音频预算超限即明确失败（S1011-025）', () => {
+  it('超预算后上报 audio_budget_exceeded：该回合失败、不派模型、已说内容留档', async () => {
+    const rig = setup({ config: { MAX_TURN_AUDIO_MB: '0.03' } }); // ≈31KB ≈ 1 秒音频
+    await rig.client.connect();
+    rig.client.startInput('in_long');
+    await rig.client.speak(400);
+    await rig.client.feed(1500); // 累计超过 1 秒
+    await until(() => rig.h.texts().some((frame) => frame.t === 'error' && frame.code === 'audio_budget_exceeded'), 4000, 'budget error');
+    const error = rig.h.texts().find((frame) => frame.t === 'error' && frame.code === 'audio_budget_exceeded')!;
+    expect(error.input_id).toBe('in_long');
+    expect(framesOf(rig.h, 'input_state').some((frame) => frame.state === 'failed')).toBe(true);
+    expect(rig.core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
+    const rows = rig.client.turnRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.user_text).toBe('今天天气'); // 超限前已识别出的草稿留档
   });
 });

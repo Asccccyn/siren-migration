@@ -6,3 +6,4 @@ export { CallTurnsRepository } from './call-turns-repo.ts';
 export { CallInvitesRepository } from './call-invites-repo.ts';
 export type { CallInviteRow, InviteTransition } from './call-invites-repo.ts';
 export type { CallTurnRow } from './call-turns-repo.ts';
+export { CallEventsRepository } from './call-events-repo.ts';

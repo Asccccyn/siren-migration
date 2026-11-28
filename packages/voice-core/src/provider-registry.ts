@@ -1,18 +1,25 @@
 /**
- * Provider 注册中心：按环境变量装配 ASR / TTS Provider。
- * - 优先使用显式指定的 provider（volc / elevenlabs / mock）
- * - 开发环境缺少凭据时自动回退 mock 并给出警告
- * - 生产环境缺少凭据直接抛错（不允许 Mock 混入，规范第 47 节第 15/21 条）
+ * Provider 注册中心：按环境变量装配 ASR / TTS Provider 与统一 TTS 调度。
+ * - 选中什么 provider 就用什么：本地 provider 缺配置、报错、busy 一律明确失败，不跨 provider 回退；
+ * - 火山 / ElevenLabs 在**非生产**环境缺少凭据时回退 mock 并给出警告（开发便利，行为沿用）；
+ * - 生产环境缺少凭据直接抛错（不允许 Mock 混入，规范第 47 节第 15/21 条）；
+ * - TTS 推理容量统一由 TtsScheduler 持有：本地 provider 一个全局推理槽（语音条、电话片段、
+ *   声音设计、试音共用）；云端 provider 没有本地槽约束，直接透传。
+ * 火山 ASR 与 TTS 共用同一组凭据判定（volcAsrReady）：隔离火山 TTS 不会停掉仍在用的火山 ASR。
  */
 import type {
   AsrProvider,
+  BatchAsrProvider,
   BatchTtsProvider,
-  TtsProvider
+  TtsProvider,
+  VoiceDesignProvider
 } from '@siren/contracts';
 import { HttpCoreBridge, MockCoreBridge } from '@siren/core-bridge';
 import type { CoreBridge } from '@siren/core-bridge';
 import { ElevenLabsTtsProvider } from '@siren/provider-elevenlabs';
+import { LocalTtsProvider } from '@siren/provider-local-tts';
 import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
+import { TencentStreamAsrProvider, tencentBatchUnavailable } from '@siren/provider-tencent-asr';
 import { VolcBatchAsrProvider, VolcStreamAsrProvider } from '@siren/provider-volc-asr';
 import { VolcBatchTtsProvider, VolcBidirectionalTtsProvider } from '@siren/provider-volc-tts';
 import { buildWav, pcmDurationMs } from '@siren/audio';
@@ -20,18 +27,27 @@ import type { ObjectStore } from '@siren/storage';
 import { LocalObjectStore, MemoryObjectStore, R2ObjectStore } from '@siren/storage';
 import type { Logger } from '@siren/telemetry';
 import type { SirenConfig } from './config.ts';
-import { r2ConfigurationState } from './config.ts';
+import { localTtsConfigurationIssues, r2ConfigurationState, tencentAsrConfigurationIssues } from './config.ts';
+import { TtsScheduler } from './tts-scheduler.ts';
 
 export interface ProviderBundle {
   asr: AsrProvider;
   realtimeAsr: AsrProvider;
+  /** 录音/语音条转写用的批量 provider（显式配置；腾讯候选未提供时如实失败） */
+  asrBatch: BatchAsrProvider;
   asyncTts: BatchTtsProvider;
   realtimeTts: TtsProvider;
+  /** 选了本地 provider 时存在：声音设计 / 克隆 / 删除音色能力 */
+  voiceDesign: VoiceDesignProvider | null;
+  /** 本地 provider 的健康探测（未选本地=null） */
+  localTtsHealth: (() => Promise<{ ok: boolean; state: string }>) | null;
+  /** TTS 统一调度（本地一个全局推理槽；云端无限并发） */
+  ttsScheduler: TtsScheduler;
   core: CoreBridge;
   store: ObjectStore;
   warnings: string[];
   /** 实际生效的 provider 名（写入 call_sessions 元数据） */
-  active: { asr: string; asyncTts: string; realtimeTts: string; coreBridge: string; storage: string };
+  active: { asr: string; asrBatch: string | null; asyncTts: string; realtimeTts: string; coreBridge: string; storage: string };
   /** 长生命周期资源清理（如火山双向流式 WebSocket 共享连接），app 关停时调用 */
   dispose?: () => void;
 }
@@ -41,13 +57,10 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   const isProd = config.env === 'production' && !config.allowMockInProduction;
   const disposeHooks: (() => void)[] = [];
 
-  // --- ASR ---
+  // --- ASR（实时流） ---
   let asr: AsrProvider;
   let asrName = config.providers.asr;
-  // 新版控制台单一 API Key（VOLC_API_KEY）与旧版双件套任一齐备即算就绪
-  const volcAsrReady = Boolean(
-    (config.volc.appId && config.volc.accessToken) || config.volc.apiKey
-  );
+  const volcAsrReady = Boolean((config.volc.appId && config.volc.accessToken) || config.volc.apiKey);
   if (asrName === 'mock') {
     assertMockAllowed(isProd, 'ASR_PROVIDER');
     asr = new MockAsrProvider();
@@ -58,19 +71,67 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     warnings.push('火山 ASR 凭据缺失，开发环境回退 MockAsrProvider');
     asrName = 'mock(dev-fallback)';
     asr = new MockAsrProvider();
+  } else if (asrName === 'tencent') {
+    // 腾讯候选：配置不全明确报缺什么，不静默换 provider（任何环境）
+    const issues = tencentAsrConfigurationIssues(config);
+    if (issues.length > 0) throw new Error(`ASR_PROVIDER=tencent 配置不全：${issues.join('；')}`);
+    const stream = new TencentStreamAsrProvider({
+      appId: config.tencent.appId,
+      secretId: config.tencent.secretId,
+      secretKey: config.tencent.secretKey,
+      endpoint: tencentEndpoint(config.tencent.wsUrl),
+      engineModelType: config.tencent.engineModelType,
+      hotwordId: config.tencent.hotwordId || undefined,
+      connectTimeoutMs: config.tencent.connectTimeoutMs
+    }, logger);
+    asr = { transcribe: tencentBatchUnavailable.transcribe, createStream: (options, handlers) => stream.createStream(options, handlers) };
   } else {
     throw new Error(`不支持的 ASR_PROVIDER: ${asrName}`);
   }
 
+  // --- ASR（录音/语音条转写）：显式配置优先；否则跟随 ASR_PROVIDER 的同族批量实现 ---
+  let asrBatch: BatchAsrProvider = asrName.startsWith('mock') ? asr : volcBatchProvider(config);
+  let asrBatchName: string | null = asrName.startsWith('mock') ? 'mock' : 'volc';
+  if (config.providers.asrBatch) {
+    if (config.providers.asrBatch === 'volc' && volcAsrReady) {
+      asrBatch = volcBatchProvider(config);
+      asrBatchName = 'volc';
+    } else if (config.providers.asrBatch === 'mock') {
+      assertMockAllowed(isProd, 'ASR_BATCH_PROVIDER');
+      asrBatch = new MockAsrProvider();
+      asrBatchName = 'mock';
+    } else {
+      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 volc | mock）`);
+    }
+  } else if (asrName === 'tencent') {
+    // 腾讯候选只实现实时流：录音转写没有隐式回落
+    asrBatch = { transcribe: tencentBatchUnavailable.transcribe };
+    asrBatchName = null;
+    warnings.push('ASR_PROVIDER=tencent 未配置 ASR_BATCH_PROVIDER：语音条转写将明确失败（不会静默改用其他 provider）');
+  }
+
   // --- TTS ---
+  const localIssues = localTtsConfigurationIssues(config);
+  if (localIssues.length > 0) throw new Error(`本地 TTS 配置不全：${localIssues.join('；')}`);
+  const local = (config.providers.asyncTts === 'local' || config.providers.realtimeTts === 'local')
+    ? new LocalTtsProvider({
+        baseUrl: config.localTts.baseUrl,
+        wsUrl: config.localTts.wsUrl,
+        modelRevision: config.localTts.modelRevision,
+        serverRevision: config.localTts.serverRevision,
+        connectTimeoutMs: config.localTts.connectTimeoutMs
+      })
+    : null;
+
   // forRealtime=true 返回完整 TtsProvider（真流式）；false 返回纯 BatchTtsProvider
-  const buildTts = (
-    configured: string,
-    forRealtime: boolean
-  ): { tts: TtsProvider | BatchTtsProvider; name: string } => {
+  const buildTts = (configured: string, forRealtime: boolean): { tts: TtsProvider | BatchTtsProvider; name: string } => {
     if (configured === 'mock') {
       assertMockAllowed(isProd, 'TTS provider');
       return { tts: new MockTtsProvider(), name: 'mock' };
+    }
+    if (configured === 'local') {
+      // 同一个实例、同一份音色登记；没有内置等待队列，也没有任何回退
+      return { tts: local!, name: 'local' };
     }
     if (configured === 'elevenlabs') {
       if (!config.elevenlabs.apiKey) {
@@ -116,8 +177,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
           logger
         );
       if (forRealtime) {
-        // 实时链路：v3 双向流式为主，批量兜底（降级链规范第 40 节）。
-        // apiKey 账号没有 v1 批量端点权限——兜底同样用双向流式聚合（审计 F-A 修复）
+        // 实时链路：v3 双向流式为主，同 provider 的整段合成作为零输出时的有限重试路径
         const bidirectional = makeBidirectional();
         disposeHooks.push(() => bidirectional.dispose());
         let fallback: BatchTtsProvider;
@@ -129,8 +189,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
           fallback = makeBatch();
         }
         const realtime: TtsProvider = {
-          // JV-12（联合审计 2026-10-26）：批量兜底同样透传 AbortSignal——
-          // 此前只转 request 丢掉 signal，流式零输出转 batch 后取消仍继续合成
+          // 批量重试同样透传 AbortSignal——流式零输出转 batch 后取消仍继续合成的问题不再出现
           synthesize: (request, signal) => fallback.synthesize(request, signal),
           synthesizeStream: (request, signal) => bidirectional.synthesizeStream(request, signal)
         };
@@ -151,6 +210,18 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   const asyncTtsBundle = buildTts(config.providers.asyncTts, false);
   const realtimeTtsBundle = buildTts(config.providers.realtimeTts, true);
   const realtimeTts: TtsProvider = realtimeTtsBundle.tts as TtsProvider;
+
+  // --- TTS 统一调度：本地 provider 一个全局推理槽；云端无限并发 ---
+  const usesLocal = local !== null;
+  const ttsScheduler = new TtsScheduler(
+    usesLocal ? config.localTts.slots : Number.POSITIVE_INFINITY,
+    {
+      queueTimeoutMs: config.realtime.tts.queueTimeoutMs,
+      runTimeoutMs: config.realtime.tts.runTimeoutMs,
+      longJobQueueTimeoutMs: 600_000
+    },
+    logger?.child({ component: 'tts-scheduler' })
+  );
 
   // --- Core Bridge ---
   let core: CoreBridge;
@@ -204,13 +275,18 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   return {
     asr,
     realtimeAsr: asr,
-    asyncTts: asyncTtsBundle.tts,
+    asrBatch,
+    asyncTts: asyncTtsBundle.tts as BatchTtsProvider,
     realtimeTts,
+    voiceDesign: local,
+    localTtsHealth: local ? () => local.health() : null,
+    ttsScheduler,
     core,
     store,
     warnings,
     active: {
       asr: asrName,
+      asrBatch: asrBatchName,
       asyncTts: asyncTtsBundle.name,
       realtimeTts: realtimeTtsBundle.name,
       coreBridge: coreName,
@@ -221,9 +297,29 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   };
 }
 
+function tencentEndpoint(wsUrl: string): string {
+  try {
+    const url = new URL(wsUrl);
+    return `${url.host}${url.pathname.replace(/\/$/, '')}`;
+  } catch {
+    return wsUrl.replace(/^wss?:\/\//, '').replace(/\/$/, '');
+  }
+}
+
+function volcBatchProvider(config: SirenConfig): VolcBatchAsrProvider {
+  return new VolcBatchAsrProvider({
+    appId: config.volc.appId,
+    accessToken: config.volc.accessToken,
+    apiKey: config.volc.apiKey || undefined,
+    resourceId: config.volc.asrBatchResourceId,
+    endpointUrl: config.volc.asrBatchUrl,
+    timeoutMs: config.volc.httpTimeoutMs
+  });
+}
+
 /**
  * 把双向流式 TTS 聚合成批量接口。
- * 新版 API Key 账号没有 v1 批量端点权限，异步链路（语音消息合成）以
+ * 新版 API Key 账号没有 v1 批量端点权限，异步语音链路（语音消息合成）以
  * 一次完整的双向流式会话等价实现 synthesize。
  */
 function aggregateBidiAsBatch(bidi: VolcBidirectionalTtsProvider): BatchTtsProvider {
@@ -231,11 +327,13 @@ function aggregateBidiAsBatch(bidi: VolcBidirectionalTtsProvider): BatchTtsProvi
     synthesize: async (request, signal) => {
       const parts: Buffer[] = [];
       let sampleRate = request.sampleRate ?? 24000;
+      let completeness: 'complete' | 'truncated' | 'unconfirmed' = 'unconfirmed';
       for await (const chunk of bidi.synthesizeStream(request, signal)) {
+        if (chunk.finish) completeness = chunk.finish.completeness;
         parts.push(chunk.audio);
         sampleRate = chunk.sampleRate;
       }
-      return packageBidirectionalPcmForBatch(Buffer.concat(parts), sampleRate, request.format);
+      return { ...packageBidirectionalPcmForBatch(Buffer.concat(parts), sampleRate, request.format), completeness };
     }
   };
 }
@@ -268,14 +366,7 @@ export function packageBidirectionalPcmForBatch(
 }
 
 function compositeVolcAsr(config: SirenConfig): AsrProvider {
-  const batch = new VolcBatchAsrProvider({
-    appId: config.volc.appId,
-    accessToken: config.volc.accessToken,
-    apiKey: config.volc.apiKey || undefined,
-    resourceId: config.volc.asrBatchResourceId,
-    endpointUrl: config.volc.asrBatchUrl,
-    timeoutMs: config.volc.httpTimeoutMs
-  });
+  const batch = volcBatchProvider(config);
   const stream = new VolcStreamAsrProvider({
     appId: config.volc.appId,
     accessToken: config.volc.accessToken,
@@ -296,16 +387,24 @@ function assertMockAllowed(isProd: boolean, what: string): void {
 
 /** 测试辅助：全套内存化 Provider */
 export function buildMemoryProviders(): ProviderBundle {
+  const mockTts = new MockTtsProvider();
+  const scheduler = new TtsScheduler(Number.POSITIVE_INFINITY, { queueTimeoutMs: 30000, runTimeoutMs: 60000, longJobQueueTimeoutMs: 600000 });
+  const mockAsr = new MockAsrProvider();
   return {
-    asr: new MockAsrProvider(),
-    realtimeAsr: new MockAsrProvider(),
-    asyncTts: new MockTtsProvider(),
-    realtimeTts: new MockTtsProvider(),
+    asr: mockAsr,
+    realtimeAsr: mockAsr,
+    asrBatch: mockAsr,
+    asyncTts: mockTts,
+    realtimeTts: mockTts,
+    voiceDesign: null,
+    localTtsHealth: null,
+    ttsScheduler: scheduler,
     core: new MockCoreBridge({ reply: '嗯，我在听。你说，我慢慢回。', intervalMs: 1, charsPerDelta: 2 }),
     store: new MemoryObjectStore(),
     warnings: [],
     active: {
       asr: 'mock',
+      asrBatch: 'mock',
       asyncTts: 'mock',
       realtimeTts: 'mock',
       coreBridge: 'mock',

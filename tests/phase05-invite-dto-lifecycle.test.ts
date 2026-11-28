@@ -1,23 +1,19 @@
-// Phase 0.5 整改验证（跨仓预审 F-02/F-04，2026-10-25）：
-// - F-02：/v1/conversations/:id/invites 的 active 与 recent 同一 DTO（invite_id 键）——
-//   消费者（est 横幅/接听/拒接/模型取消）读 invite_id 不再得到 undefined。
-// - F-04：CallCenter 会话注册/销毁驱动 est 生命周期回调（register/end）——
-//   Siren 拥有通话生死，终态同步不依赖浏览器页面收口。
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
-import { openDatabase, CallInvitesRepository, CallSessionsRepository } from '@siren/storage';
 import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
 import { MockCoreBridge } from '@siren/core-bridge';
-import { CallCenter, FillerManager } from '@siren/voice-core';
+import { CallInvitesRepository, CallEventsRepository, CallSessionsRepository, openDatabase } from '@siren/storage';
+import { CallCenter, CallEventNotifier, FillerManager } from '@siren/voice-core';
 import { registerCallInviteRoutes } from '../apps/server/src/routes/call-invites.ts';
-import { silentLogger, testConfig, testProfiles } from './helpers.ts';
+import { silentLogger, testConfig, testProfiles, unlimitedScheduler } from './helpers.ts';
+
 
 describe('F-02 邀请 DTO：active 投影带 invite_id', () => {
   it('创建→列表 active.invite_id→按该 id 接听成功→列表 active=null + recent 记录', async () => {
     const db = openDatabase(':memory:');
     const repo = new CallInvitesRepository(db);
     const app = Fastify();
-    registerCallInviteRoutes(app, { invites: repo });
+    registerCallInviteRoutes(app, { invites: repo, callEvents: null });
     await app.ready();
 
     const created = await app.inject({ method: 'POST', url: '/v1/invites', payload: { conversation_id: 'c1' } });
@@ -50,40 +46,71 @@ describe('F-02 邀请 DTO：active 投影带 invite_id', () => {
   });
 });
 
-describe('F-04 CallCenter 生命周期回调（S→est 终态同步接线）', () => {
-  it('WS 会话注册触发 register；destroy（linger/断线同路径）触发 end', async () => {
-    const events: Array<{ what: string; callId: string; conversationId: string | null }> = [];
+describe('通话事件（S→宿主）：接通与结束经同一投递链', () => {
+  function centerWith(posted: import('@siren/contracts').CallEvent[], db = openDatabase(':memory:')) {
+    const notifier = new CallEventNotifier({
+      store: new CallEventsRepository(db),
+      logger: silentLogger,
+      post: async (event) => { posted.push(event); return 'ok'; }
+    });
     const center = new CallCenter({
       config: testConfig({}),
       logger: silentLogger,
       realtimeAsr: new MockAsrProvider(),
       realtimeTts: new MockTtsProvider(),
       core: new MockCoreBridge(),
+      ttsScheduler: unlimitedScheduler(),
+      eventNotifier: notifier,
       fillers: new FillerManager('/unused', false, silentLogger),
       profiles: testProfiles(),
-      callLifecycle: {
-        register: (callId, conversationId) => events.push({ what: 'register', callId, conversationId }),
-        end: (callId, conversationId) => events.push({ what: 'end', callId, conversationId })
-      }
+      sessionsRepo: new CallSessionsRepository(db)
     });
+    return { center, notifier };
+  }
+
+  it('签发 token ≠ 接通：WS 连上也不算；媒体就绪才发 connected，destroy 发一次 ended', async () => {
+    const posted: import('@siren/contracts').CallEvent[] = [];
+    const { center, notifier } = centerWith(posted);
     const call = await center.createCall({ conversationId: 'primary' });
-    expect(events).toEqual([]); // 签发 token ≠ 通话开始：未连 WS 不通知
     const session = center.createSession({
       callId: call.callId,
       reservation: center.verifyToken(call.callId, call.token)!,
-      send: () => undefined,
-      bufferedAmount: () => 0,
-      close: () => undefined
+      send: () => undefined, bufferedAmount: () => 0, close: () => undefined
     });
-    expect(session).not.toBeNull();
-    expect(events).toEqual([{ what: 'register', callId: call.callId, conversationId: 'primary' }]);
-
+    session!.handleMessage({ t: 'ready', protocol: 3, capabilities: { continuous_capture: true, playback_cursor: true } });
+    session!.handleMessage({ t: 'capture', event: 'started', capture_id: 'cap' });
+    await notifier.settled();
+    expect(posted).toEqual([]); // WS 已连接、媒体未就绪：还不是接通
+    session!.handleMessage({ t: 'media_ready', capture_id: 'cap', output: 'ready' });
+    await notifier.settled();
+    expect(posted).toEqual([expect.objectContaining({ type: 'connected', call_id: call.callId, conversation_id: 'primary', output_ready: true })]);
     session!.destroy('model_hangup');
-    expect(events).toEqual([
-      { what: 'register', callId: call.callId, conversationId: 'primary' },
-      { what: 'end', callId: call.callId, conversationId: 'primary' }
+    await notifier.settled();
+    expect(posted.filter((event) => event.type === 'ended')).toEqual([
+      expect.objectContaining({ call_id: call.callId, conversation_id: 'primary', reason: 'model_hangup', initiator: 'assistant', had_session: true })
     ]);
     expect(center.getSession(call.callId)).toBeUndefined();
+    // 同一真实事件只有一个 event_id：宿主以它为唯一消费标识
+    expect(new Set(posted.map((event) => event.event_id)).size).toBe(posted.length);
+  });
+
+  it('用户挂断（硬终结）：立即收口在途通话，重复挂断幂等', async () => {
+    const posted: import('@siren/contracts').CallEvent[] = [];
+    const { center } = centerWith(posted);
+    const call = await center.createCall({ conversationId: 'primary' });
+    const session = center.createSession({
+      callId: call.callId,
+      reservation: center.verifyToken(call.callId, call.token)!,
+      send: () => undefined, bufferedAmount: () => 0, close: () => undefined
+    });
+    session!.handleMessage({ t: 'ready', protocol: 3, capabilities: { continuous_capture: true, playback_cursor: true } });
+    session!.handleMessage({ t: 'capture', event: 'started', capture_id: 'cap' });
+    session!.handleMessage({ t: 'media_ready', capture_id: 'cap', output: 'ready' });
+    expect(center.hangup(call.callId, 'user_hangup')).toBe('ended');
+    expect(session!.destroyed).toBe(true);
+    expect(center.hangup(call.callId, 'user_hangup')).toBe('ended'); // 预留已终结/会话已无：幂等
+    expect(center.describeCall(call.callId)!.db_status).toBe('ended');
+    expect(center.hangup('call-unknown', 'user_hangup')).toBe('not_found');
   });
 });
 
@@ -95,6 +122,8 @@ describe('JV-04 会话事实查询（GET /v1/calls/:id，est 对账源）', () =
       realtimeAsr: new MockAsrProvider(),
       realtimeTts: new MockTtsProvider(),
       core: new MockCoreBridge(),
+      ttsScheduler: unlimitedScheduler(),
+      eventNotifier: null,
       fillers: new FillerManager('/unused', false, silentLogger),
       profiles: testProfiles(),
       sessionsRepo: new CallSessionsRepository(openDatabase(':memory:'))

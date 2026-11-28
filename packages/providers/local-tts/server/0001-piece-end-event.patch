@@ -1,0 +1,62 @@
+diff --git a/breeze_infer/ws_server.py b/breeze_infer/ws_server.py
+index 988f4ff..cd127c2 100644
+--- a/breeze_infer/ws_server.py
++++ b/breeze_infer/ws_server.py
+@@ -415,6 +415,9 @@ class _PieceResult:
+ 
+     anchor: CodesRef | None = None
+     truncated: bool = False
++    # siren patch 0001: frames the backbone generated for the piece (pad frames included);
++    # the piece is truncated when it ran to its frame limit instead of ending on EOS
++    frames: int = 0
+ 
+ 
+ def _prepare(
+@@ -474,6 +477,13 @@ def _piece_audio(
+     frame limit, where its audio may stop mid-word, leaves them in `result` as the anchor for
+     the later pieces. Built here, on the GPU thread, because the frames are device tensors."""
+     frames: list[Any] | None = [] if collect_anchor else None
++    result.frames = 0
++
++    def observe(frame: Any) -> None:
++        result.frames += 1
++        if frames is not None:
++            frames.append(frame)
++
+     yield from generate_piece(
+         runtime,
+         inputs,
+@@ -488,12 +498,13 @@ def _piece_audio(
+         top_p=config.top_p,
+         repetition_penalty=config.repetition_penalty,
+         max_new_tokens=frame_limit,
+-        token_observer=None if frames is None else frames.append,
++        token_observer=observe,
+     )
++    if result.frames >= frame_limit:
++        result.truncated = True
+     if frames is None:
+         return
+-    if len(frames) >= frame_limit:
+-        result.truncated = True
++    if result.truncated:
+         return
+     codes = anchor_codes(frames, int(runtime.model.config.codebook_pad_token_id))
+     if codes is not None:
+@@ -811,6 +822,16 @@ class _Channel:
+                     if chunk is DONE:
+                         if result.truncated:
+                             self._skip_anchor(piece, "piece_truncated")
++                        # siren patch 0001: the piece's own completion status, so a client can
++                        # tell a natural EOS ending from a run to the frame limit
++                        self._send_event(
++                            {
++                                "type": "piece_end",
++                                "piece_index": piece.index,
++                                "finish": "frame_limit" if result.truncated else "eos",
++                                "frames": result.frames,
++                            }
++                        )
+                         return result.anchor, "done"
+                     self._enqueue(chunk)
+             return None, "cancelled"

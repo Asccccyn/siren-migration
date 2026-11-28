@@ -3,6 +3,7 @@ export type { VolcBatchAsrConfig } from './batch.ts';
 export { VolcStreamAsrProvider } from './stream.ts';
 export {
   buildFullRequest,
+  buildHotwordContext,
   encodeAudioFrame,
   encodeLastAudioFrame,
   decodeServerFrame

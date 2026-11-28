@@ -1,11 +1,12 @@
 /**
  * 火山大模型流式 ASR v3（P0-8）：本地假火山服务器（真 WebSocket）验证
  * 握手 headers、首帧 full request、分批上行、末包 last-packet、
- * partial 更新 / final 只提交一次 / duplicate final 不重复拼接 / abort / socket close。
+ * 结果快照（替换语义）/ final 只提交一次 / duplicate final 不重复拼接 / abort / socket close / 热词直传。
  */
 import { describe, expect, it, afterAll } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import type { AsrResultUpdate } from '@siren/contracts';
 import { VolcStreamAsrProvider } from '@siren/provider-volc-asr';
 import type { VolcAsrStreamConfig } from '@siren/provider-volc-asr';
 import { createLogger } from '@siren/telemetry';
@@ -128,10 +129,10 @@ describe('VolcStreamAsrProvider（P0-8 v3 重写）', () => {
     servers.push(server);
     const asr = provider(server.port);
 
-    const partials: string[] = [];
+    const snapshots: AsrResultUpdate[] = [];
     const stream = await asr.createStream(
       { language: 'zh-CN' },
-      { onPartial: (text) => partials.push(text) }
+      { onResult: (update) => snapshots.push(update) }
     );
     stream.feed(PCM);
     stream.feed(PCM);
@@ -150,6 +151,20 @@ describe('VolcStreamAsrProvider（P0-8 v3 重写）', () => {
     expect(server.seen.lastFrameHeader & 0x0f).toBe(0x02); // last packet flag
     expect(result.text).toBe('你好。');
     expect(result.language).toBe('zh-CN');
+    expect(result.finality).toBe('final');
+    expect(result.segments).toEqual([expect.objectContaining({ text: '你好。', definite: true })]);
+  });
+
+  it('热词直传：按官方格式放进 request.corpus.context（JSON 字符串），没有权重字段', async () => {
+    const server = await startFakeServer({});
+    servers.push(server);
+    const asr = provider(server.port);
+    const stream = await asr.createStream({ language: 'zh-CN', hotwords: ['宿主用户', 'char'] }, {});
+    stream.feed(PCM);
+    await stream.end();
+    const request = server.seen.firstRequest!.request as { corpus?: { context?: string } };
+    expect(JSON.parse(request.corpus!.context!)).toEqual({ hotwords: [{ word: '宿主用户' }, { word: 'char' }] });
+    expect(server.seen.firstRequest).not.toHaveProperty('corpus');
   });
 
   it('partial 覆盖式更新；definite final 只提交一次（重复 final 不重复拼接）', async () => {
@@ -163,12 +178,15 @@ describe('VolcStreamAsrProvider（P0-8 v3 重写）', () => {
     });
     servers.push(server);
     const asr = provider(server.port);
-    const partials: string[] = [];
-    const stream = await asr.createStream({ language: 'zh-CN' }, { onPartial: (t) => partials.push(t) });
+    const snapshots: AsrResultUpdate[] = [];
+    const stream = await asr.createStream({ language: 'zh-CN' }, { onResult: (update) => snapshots.push(update) });
     stream.feed(PCM);
     const result = await stream.end();
-    expect(partials).toEqual(['嗯，', '嗯，我在']);
-    expect(result.text).toBe('嗯，我在听。'); // 不重复
+    // 中间结果是替换：尾部未固定分句的文本被覆盖，不是追加
+    expect(snapshots.map((update) => update.text)).toEqual(['嗯，', '嗯，我在', '嗯，我在听。']);
+    expect(snapshots[1]!.segments).toEqual([{ key: 'tail', text: '嗯，我在', definite: false }]);
+    expect(snapshots[2]!.segments).toEqual([expect.objectContaining({ text: '嗯，我在听。', definite: true })]);
+    expect(result.text).toBe('嗯，我在听。'); // 服务端重复下发的 definite 不重复拼接
   });
 
   it('F13：相同文字、不同 start_time 的两句话都保留；同句跨帧重发只提交一次', async () => {
@@ -189,11 +207,13 @@ describe('VolcStreamAsrProvider（P0-8 v3 重写）', () => {
     });
     servers.push(server);
     const asr = provider(server.port);
-    const stream = await asr.createStream({ language: 'zh-CN' }, {});
+    const snapshots: AsrResultUpdate[] = [];
+    const stream = await asr.createStream({ language: 'zh-CN' }, { onResult: (update) => snapshots.push(update) });
     stream.feed(PCM);
     const result = await stream.end();
     // 旧的后缀去重会把第二处真实重复话语删掉，只剩一个"你好。"
     expect(result.text).toBe('你好。你好。');
+    expect(snapshots.at(-1)!.segments.map((segment) => segment.key)).toEqual(['s0', 's2000']);
   });
 
   it('abort：pending final 被拒绝', async () => {
@@ -209,7 +229,7 @@ describe('VolcStreamAsrProvider（P0-8 v3 重写）', () => {
     await expect(pending).rejects.toThrowError(/abort/i);
   });
 
-  it('socket 提前关闭：end() 采用已有结果兜底', async () => {
+  it('socket 提前关闭：采用已有结果但如实标记 degraded（不是 provider 的终稿）', async () => {
     const server = await startFakeServer({ closeOnLast: true });
     servers.push(server);
     const asr = provider(server.port);
@@ -217,5 +237,6 @@ describe('VolcStreamAsrProvider（P0-8 v3 重写）', () => {
     stream.feed(PCM);
     const result = await stream.end(); // 服务端直接 close，不回 final
     expect(result.text).toBe(''); // 明确无结果，不猜内容
+    expect(result.finality).toBe('degraded');
   });
 });

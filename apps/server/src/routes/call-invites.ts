@@ -4,7 +4,8 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
-import type { CallInvitesRepository } from '@siren/storage';
+import type { CallInvitesRepository, CallInviteRow } from '@siren/storage';
+import type { CallEventNotifier } from '@siren/voice-core';
 
 const createBody = z.object({
   conversation_id: z.string().min(1).max(128),
@@ -16,6 +17,8 @@ const DEFAULT_TTL_S = 45;
 
 export interface CallInviteRoutesDeps {
   invites: CallInvitesRepository;
+  /** 邀请终态（拒接/取消/未接）作为通话事件送达宿主；未装配时为空 */
+  callEvents: CallEventNotifier | null;
 }
 
 export function registerCallInviteRoutes(app: FastifyInstance, deps: CallInviteRoutesDeps): void {
@@ -44,6 +47,7 @@ export function registerCallInviteRoutes(app: FastifyInstance, deps: CallInviteR
     const before = deps.invites.get(inviteId);
     if (!before) { await reply.code(404).send({ error: 'invite_not_found' }); return; }
     const { row, changed } = deps.invites.transition(inviteId, to, { now: Date.now(), onlyBeforeExpiry: to === 'accepted' });
+    if (changed) emitInviteTerminal(deps.callEvents, row);
     // 竞争语义：接听与过期同时发生只成功一个（changed=false 且 state=expired=过期已先回收）
     if (to === 'accepted' && !changed && row.state === 'pending') {
       await reply.code(409).send({ error: 'transition_conflict', state: row.state });
@@ -101,9 +105,42 @@ export function registerCallInviteRoutes(app: FastifyInstance, deps: CallInviteR
   });
 }
 
+/**
+ * 邀请终态 → 通话事件。拒接、发起方取消、自然未接是三个不同事实，原因各自保留，
+ * 不互相冒充；宿主以 event_id 为唯一消费标识各回应一次。
+ */
+export function emitInviteTerminal(callEvents: CallEventNotifier | null, row: CallInviteRow): void {
+  if (!callEvents || !callEvents.enabled) return;
+  const typeByState: Record<string, 'rejected' | 'cancelled_by_caller' | 'missed'> = {
+    declined: 'rejected',
+    cancelled: 'cancelled_by_caller',
+    expired: 'missed'
+  };
+  const type = typeByState[row.state];
+  if (!type) return;
+  callEvents.emit({
+    type,
+    call_id: null,
+    invite_id: row.id,
+    conversation_id: row.conversation_id,
+    at: new Date(row.updated_at).toISOString(),
+    state_version: row.state_version,
+    initiator: type === 'rejected' ? 'user' : type === 'cancelled_by_caller' ? 'assistant' : 'server',
+    reason: row.ended_reason ?? row.state
+  });
+}
+
 /** 服务端过期 sweeper（app 启动恢复=立即一跳；此后周期回收）。不占请求路径。 */
-export function startInviteExpirySweeper(invites: CallInvitesRepository, intervalMs = 5000): () => void {
-  const tick = (): void => { try { invites.sweepExpired(Date.now()); } catch { /* 下一跳再试 */ } };
+export function startInviteExpirySweeper(
+  invites: CallInvitesRepository,
+  callEvents: CallEventNotifier | null,
+  intervalMs = 5000
+): () => void {
+  const tick = (): void => {
+    try {
+      for (const row of invites.sweepExpired(Date.now())) emitInviteTerminal(callEvents, row);
+    } catch { /* 下一跳再试 */ }
+  };
   tick(); // 重启恢复：启动即回收已过期邀请
   const timer = setInterval(tick, intervalMs);
   timer.unref?.();

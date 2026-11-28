@@ -4,7 +4,13 @@
  */
 import type { Logger } from '@siren/telemetry';
 import { errorFields } from '@siren/telemetry';
-import { CoreBridgeError, type CoreBridge, type CoreDelta, type CoreTurnInput } from './types.ts';
+import {
+  CoreBridgeError,
+  type CoreAdmission,
+  type CoreBridge,
+  type CoreDelta,
+  type CoreTurnInput
+} from './types.ts';
 
 export interface HttpCoreBridgeOptions {
   baseUrl: string;
@@ -18,7 +24,10 @@ export class HttpCoreBridge implements CoreBridge {
 
   constructor(private readonly options: HttpCoreBridgeOptions) {}
 
-  async *streamReply(input: CoreTurnInput): AsyncGenerator<CoreDelta> {
+  async *streamReply(
+    input: CoreTurnInput,
+    onAdmission?: (admission: CoreAdmission) => void
+  ): AsyncGenerator<CoreDelta> {
     const controller = new AbortController();
     this.controllers.set(input.turnId, controller);
     // F11：超时与主动取消共用 abort 信号，必须单独标记——
@@ -44,17 +53,30 @@ export class HttpCoreBridge implements CoreBridge {
           turn_id: input.turnId,
           modality: input.modality,
           text: input.text,
-        ...(input.audioRef ? { audio_ref: input.audioRef } : {}),
-          ...(input.interruptedTurn ? {
-            interrupted_turn: {
-              turn_id: input.interruptedTurn.turnId,
-              input_id: input.interruptedTurn.inputId,
-              output_stream_id: input.interruptedTurn.outputStreamId,
-              playback: input.interruptedTurn.playback.basis === 'client_reported'
-                ? { basis: 'client_reported', played_ms: input.interruptedTurn.playback.playedMs }
-                : { basis: 'unknown' }
-            }
-          } : {})
+          ...(input.audioRef ? { audio_ref: input.audioRef } : {}),
+          ...(input.playbackReport?.length
+            ? {
+                playback_report: input.playbackReport.map((report) => ({
+                  response_id: report.responseId,
+                  segments_total: report.segmentsTotal,
+                  segments_drained: report.segmentsDrained,
+                  ...(report.partial
+                    ? {
+                        partial: {
+                          sequence: report.partial.sequence,
+                          played_samples: report.partial.playedSamples,
+                          total_samples: report.partial.totalSamples
+                        }
+                      }
+                    : {}),
+                  unplayed_from: report.unplayedFrom,
+                  discarded: report.discarded
+                }))
+              }
+            : {}),
+          ...(input.trigger
+            ? { trigger: { kind: input.trigger.kind, event_id: input.trigger.eventId, opportunity_id: input.trigger.opportunityId } }
+            : {})
         }),
         signal: controller.signal
       });
@@ -76,7 +98,13 @@ export class HttpCoreBridge implements CoreBridge {
           const line = buffer.slice(0, newlineIndex).trim();
           buffer = buffer.slice(newlineIndex + 1);
           if (!line) continue;
-          let message: { type?: string; text?: string; message?: string };
+          let message: {
+            type?: string;
+            text?: string;
+            message?: string;
+            est_turn_id?: string;
+            replayed?: boolean;
+          };
           try {
             message = JSON.parse(line);
           } catch {
@@ -86,6 +114,8 @@ export class HttpCoreBridge implements CoreBridge {
           }
           if (message.type === 'delta' && typeof message.text === 'string' && message.text.length > 0) {
             yield { text: message.text };
+          } else if (message.type === 'admitted' && typeof message.est_turn_id === 'string') {
+            onAdmission?.({ estTurnId: message.est_turn_id, replayed: message.replayed === true });
           } else if (message.type === 'done') {
             completed = true;
             break outer;

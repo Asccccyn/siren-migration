@@ -48,12 +48,19 @@ export class CallInvitesRepository {
     return { row: this.get(id)!, changed: info.changes > 0 };
   }
 
-  /** 服务端过期回收（sweeper 每跳 + 重启后首跳）：不依赖任何页面轮询。 */
-  sweepExpired(now: number): number {
-    const info = this.db.prepare(`UPDATE call_invites SET state = 'expired', state_version = state_version + 1,
+  /**
+   * 服务端过期回收（sweeper 每跳 + 重启后首跳）：不依赖任何页面轮询。
+   * 返回本次被回收的邀请行（调用方据此发出"未接"通话事件）。
+   */
+  sweepExpired(now: number): CallInviteRow[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM call_invites WHERE state = 'pending' AND expires_at < ?`
+    ).all(now) as CallInviteRow[];
+    if (rows.length === 0) return rows;
+    this.db.prepare(`UPDATE call_invites SET state = 'expired', state_version = state_version + 1,
       ended_reason = 'invite_expired', updated_at = ?
       WHERE state = 'pending' AND expires_at < ?`).run(now, now);
-    return info.changes;
+    return rows.map((row) => ({ ...row, state: 'expired', state_version: row.state_version + 1, ended_reason: 'invite_expired', updated_at: now }));
   }
 
   /** 当前有效邀请（给前端来电页/重启恢复用） */

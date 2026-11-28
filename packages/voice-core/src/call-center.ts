@@ -1,32 +1,46 @@
 /**
  * CallCenter：实时通话的创建 / 鉴权 / 会话注册。
- * - POST /v1/calls 在这里发短生命周期 token，并冻结 conversation / voice profile（P0-5）
+ * - POST /v1/calls 在这里发短生命周期 token，并冻结 conversation / voice profile / 热词（P0-5）
  * - WebSocket 握手只校验 callId + token，上下文一律从 reservation 恢复
  * - 会话注册表保证 close 后不残留任务、同 call_id 不允许双连接
+ * - 通话事件（接通/结束）经全局唯一的 CallEventNotifier 送到宿主；没有并行的生命周期通知通道
+ * - 活动通话数在这里维护（活动通话内不启动长时间占槽的声音设计/编码）
  */
 import { randomUUID } from 'node:crypto';
-import type { AsrProvider, CallTurnAudio, RealtimeVoiceProvider, TtsProvider } from '@siren/contracts';
+import type { CallTurnAudio, RealtimeVoiceProvider, StreamAsrProvider, TtsProvider } from '@siren/contracts';
 import type { CoreBridge } from '@siren/core-bridge';
 import type { CallSessionsRepository, CallTurnsRepository } from '@siren/storage';
 import type { Logger } from '@siren/telemetry';
 import { CallSession } from './call-session.ts';
 import { CallTokenStore, type VerifiedCallToken } from './call-token.ts';
+import type { CallEventNotifier } from './call-events.ts';
 import type { SirenConfig } from './config.ts';
+import { EnvironmentObserver, type EnvironmentAnalyzer } from './environment-observer.ts';
+import { HandoffController, RulesEndpointJudge, TimingOnlyEndpointJudge } from './handoff-controller.ts';
 import type { FillerManager } from './filler-manager.ts';
 import { CascadeRealtimeProvider } from './realtime-provider.ts';
+import type { TtsScheduler } from './tts-scheduler.ts';
 import type { VoiceProfileRegistry } from './voice-profile.ts';
 import { assertTtsProfileCompatible } from './voice-profile.ts';
 
 export interface CallCenterDeps {
   config: SirenConfig;
   logger: Logger;
-  realtimeAsr: AsrProvider;
+  realtimeAsr: StreamAsrProvider;
   realtimeTts: TtsProvider;
   core: CoreBridge;
+  /** TTS 统一调度（通话片段经它进入推理槽） */
+  ttsScheduler: TtsScheduler;
   fillers: FillerManager;
   profiles: VoiceProfileRegistry;
   sessionsRepo?: CallSessionsRepository;
   turnsRepo?: CallTurnsRepository;
+  /** 全局唯一的通话事件通知器（未装配事件存储时为空：不产生事件） */
+  eventNotifier: CallEventNotifier | null;
+  /** 宿主的机会取消入口（未配置宿主时为空） */
+  cancelOpportunity?: (opportunityId: string) => Promise<boolean>;
+  /** 环境观察的 O 分析入口（未启用/未配置 O 时为空） */
+  environmentAnalyzer?: EnvironmentAnalyzer | null;
   /** 协议②（2026-10-24）：用户原声资产化（透传 CallSession） */
   userAudio?: {
     assetsRepo: import('@siren/storage').VoiceAssetsRepository;
@@ -35,17 +49,6 @@ export interface CallCenterDeps {
   /** 元数据用：实际生效的 provider 名（写入 call_sessions） */
   asrName?: string;
   ttsName?: string;
-  /** F-04（跨仓预审 2026-10-25）：est 通话策略投影的生命周期回调——会话注册/
-   *  结束时通知宿主（POST/DELETE /v1/calls，幂等）。fire-and-forget：通知失败
-   *  不影响 Siren 自身会话生死（Siren 是通话正本，est 只是策略投影消费方）。
-   *  复用 core 桥同源配置（同 peer 同凭据），不新增第二套地址/密钥。
-   *  RV02（复审 20261106）：end 携带 hadSession——该 call 是否真实建立过 WS 会话的
-   *  正本事实（onDestroyed=true；预留终止=call_sessions.started_at）。宿主以此判定
-   *  是否产生"真实通话结束"事实，不得再把任何 end 通知当真实会话证据。 */
-  callLifecycle?: {
-    register(callId: string, conversationId: string | null): void;
-    end(callId: string, conversationId: string | null, hadSession: boolean): void;
-  };
 }
 
 export interface CreateCallResult {
@@ -58,10 +61,41 @@ export interface CreateCallResult {
   voiceProfileId: string;
 }
 
+/** 建呼时可冻结的热词上限（只是识别提示；超过的不收） */
+export const MAX_CALL_HOTWORDS = 16;
+export const MAX_HOTWORD_CHARS = 16;
+
+export function sanitizeHotwords(input: unknown): string[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  const out: string[] = [];
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    const word = item.trim();
+    if (!word || word.length > MAX_HOTWORD_CHARS) continue;
+    if (out.includes(word)) continue;
+    if (out.length >= MAX_CALL_HOTWORDS) break;
+    out.push(word);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** 按配置装配交棒控制器：没有语义判定组件时是耐心退化规则（界面如实显示退化状态） */
+export function buildHandoffController(realtime: SirenConfig['realtime']): HandoffController {
+  const judge = realtime.handoff.judge === 'none' ? new TimingOnlyEndpointJudge() : new RulesEndpointJudge();
+  return new HandoffController(judge, {
+    completeSilenceMs: realtime.handoff.completeSilenceMs,
+    uncertainSilenceMs: realtime.handoff.uncertainSilenceMs,
+    emptyCancelMs: realtime.handoff.emptyCancelMs,
+    timingOnly: realtime.handoff.judge === 'none'
+  });
+}
+
 export class CallCenter {
   private readonly tokens: CallTokenStore;
   private readonly sessions = new Map<string, CallSession>();
   private readonly retiring = new Map<string, Promise<void>>();
+  /** 本进程内已收口的通话（重复挂断幂等用；无会话库时也能回答"已结束"） */
+  private readonly endedCalls = new Set<string>();
   private stopping = false;
   /** P1-1：会话装配的唯一 Realtime Provider 出口（当前为 cascade 组合） */
   readonly voice: RealtimeVoiceProvider;
@@ -75,17 +109,18 @@ export class CallCenter {
     });
     // 审计修复（P2）：进程启动瞬间不可能有活跃通话，
     // 残留的 active 行（创建了 call 但从未连 WS / 上次进程崩溃）统一收尾
-    const cleaned = this.deps.sessionsRepo?.endAllActive(Date.now()) ?? 0;
+    const cleaned = deps.sessionsRepo?.endAllActive(Date.now()) ?? 0;
     if (cleaned > 0) {
       deps.logger.info('call_sessions_stale_cleaned', { rows: cleaned });
     }
+    deps.ttsScheduler.setActiveCalls(0);
   }
 
   get activeCount(): number {
     return this.sessions.size;
   }
 
-  async createCall(params: { conversationId?: string; voiceProfileId?: string }): Promise<CreateCallResult> {
+  async createCall(params: { conversationId?: string; voiceProfileId?: string; hotwords?: string[] }): Promise<CreateCallResult> {
     if (this.stopping) throw new Error('call_service_stopping');
     // S1011-025：全局并发通话上限——实时 ASR/TTS 是计费资源，超限拒绝新通话
     if (this.sessions.size >= this.deps.config.maxConcurrentCalls) {
@@ -97,7 +132,7 @@ export class CallCenter {
     assertTtsProfileCompatible(profile, this.deps.ttsName);
     const conversationId = params.conversationId ?? null;
     // 上下文在签发时刻冻结：token 属于哪个 conversation / profile 由服务端唯一决定
-    const { token, expiresAt } = this.tokens.issue(callId, conversationId, profile.id);
+    const { token, expiresAt } = this.tokens.issue(callId, conversationId, profile.id, params.hotwords);
     this.deps.sessionsRepo?.insert({
       id: callId,
       conversation_id: conversationId,
@@ -129,6 +164,7 @@ export class CallCenter {
       callId: result.payload.callId,
       conversationId: result.payload.conversationId,
       voiceProfileId: result.payload.voiceProfileId,
+      ...(result.payload.hotwords ? { hotwords: result.payload.hotwords } : {}),
       expiresAt: new Date(result.payload.expiresAtMs).toISOString()
     };
   }
@@ -152,7 +188,9 @@ export class CallCenter {
     const fallback = this.deps.profiles.defaultProfileId() ?? 'main';
     const baseProfile = this.deps.profiles.get(params.reservation.voiceProfileId, fallback);
     assertTtsProfileCompatible(baseProfile, this.deps.ttsName);
+    // 一通电话固定使用建呼时的声音档案快照：设置变更影响下一次适用任务，不使在途片段换引擎
     const profile = { ...baseProfile, voiceId: this.deps.profiles.resolveVoiceId(baseProfile) };
+    const { realtime } = this.deps.config;
     const session = new CallSession({
       config: this.deps.config,
       logger: this.deps.logger,
@@ -161,24 +199,43 @@ export class CallCenter {
       profile,
       voice: this.voice,
       core: this.deps.core,
+      synthesize: (callId, signal, run) => this.deps.ttsScheduler.run({ source: 'call_segment', callId }, signal, run),
       fillers: this.deps.fillers,
+      handoff: buildHandoffController(realtime),
+      ...(params.reservation.hotwords ? { hotwords: params.reservation.hotwords } : {}),
       turnsRepo: this.deps.turnsRepo,
       sessionsRepo: this.deps.sessionsRepo,
+      events: this.deps.eventNotifier,
+      ...(this.deps.environmentAnalyzer && realtime.environment.enabled
+        ? {
+            environment: new EnvironmentObserver({
+              callId: params.callId,
+              conversationId: params.reservation.conversationId,
+              sampleRate: this.voice.inputSampleRate,
+              params: { windowS: realtime.environment.windowS, maxWindowS: realtime.environment.maxWindowS, ttlS: realtime.environment.ttlS },
+              logger: this.deps.logger,
+              analyze: this.deps.environmentAnalyzer,
+              onObservation: (observation) => session.emitEnvironmentObservation(observation)
+            })
+          }
+        : {}),
+      ...(this.deps.cancelOpportunity ? { cancelOpportunity: this.deps.cancelOpportunity } : {}),
       userAudio: this.deps.userAudio,
       send: params.send,
       bufferedAmount: params.bufferedAmount,
       close: params.close,
-      onDestroyed: (s) => {
-        this.sessions.delete(s.callId);
-        this.tokens.revokeByCall(s.callId);
-        const settled = s.settled();
-        this.retiring.set(s.callId, settled);
-        void settled.then(() => this.retiring.delete(s.callId));
-        this.deps.callLifecycle?.end(s.callId, s.conversationId, true);
+      onDestroyed: (destroyed) => {
+        this.sessions.delete(destroyed.callId);
+        this.endedCalls.add(destroyed.callId);
+        this.tokens.revokeByCall(destroyed.callId);
+        this.deps.ttsScheduler.setActiveCalls(this.sessions.size);
+        const settled = destroyed.settled();
+        this.retiring.set(destroyed.callId, settled);
+        void settled.then(() => this.retiring.delete(destroyed.callId));
       }
     });
     this.sessions.set(params.callId, session);
-    this.deps.callLifecycle?.register(params.callId, params.reservation.conversationId);
+    this.deps.ttsScheduler.setActiveCalls(this.sessions.size);
     return session;
   }
 
@@ -186,20 +243,47 @@ export class CallCenter {
     return this.sessions.get(callId);
   }
 
+  /**
+   * 用户挂断（硬终结）：宿主转来的挂断命令立即收口该通电话及其在途任务，幂等。
+   * 与模型主动结束（requestHangup：应播内容收口→linger）不同，这里不等任何播放。
+   */
+  hangup(callId: string, reason = 'user_hangup'): 'ended' | 'not_found' {
+    const session = this.sessions.get(callId);
+    if (session) {
+      session.destroy(reason, { code: 1000, reason: 'user hangup' });
+      return 'ended';
+    }
+    if (this.sessions.has(callId) || this.endedCalls.has(callId)) return 'ended'; // 收尾中/已收口：重复挂断幂等
+    // 已结束的通话：重复挂断仍是"已结束"，不是"不存在"
+    const row = this.deps.sessionsRepo?.findById(callId);
+    if (row && row.status !== 'active') return 'ended';
+    return this.terminateReservation(callId, reason) === 'not_found' ? 'not_found' : 'ended';
+  }
+
   /** P3（四仓审计 20261106，V03）：终止预留——准备期挂断（已建 call 但尚未连 WS、
-   *  无 CallSession，只有 token 预留与 active 行）也由正本承接：撤握手资格、写
-   *  权威 ended、通知宿主生命周期。迟到握手因 token 已撤被拒（4001），不复活已
-   *  终止的预约。已建会话的挂断语义不变（柔性 drain/linger 归 CallSession.requestHangup）。
-   *  RV02（复审 20261106）：通知携带 hadSession（=started_at 持久事实）——从未连接的
-   *  预留取消不冒充真实通话结束。 */
-  terminateReservation(callId: string): 'terminated' | 'session_active' | 'not_found' {
+   *  无 CallSession，只有 token 预留与 active 行）也由正本承接：撤握手资格、写权威 ended。
+   *  迟到握手因 token 已撤被拒（4001），不复活已终止的预约。已建会话的结束走 CallSession。 */
+  terminateReservation(callId: string, reason = 'reservation_terminated'): 'terminated' | 'session_active' | 'not_found' {
     if (this.sessions.has(callId)) return 'session_active';
     const row = this.deps.sessionsRepo?.findById(callId);
     if (!row || row.status !== 'active') return 'not_found';
     this.tokens.revokeByCall(callId);
     this.deps.sessionsRepo?.markEnded(callId, Date.now(), 'ended');
-    this.deps.callLifecycle?.end(callId, row.conversation_id ?? null, row.started_at != null);
-    this.deps.logger.info('call_reservation_terminated', { call_id: callId });
+    this.endedCalls.add(callId);
+    this.deps.logger.info('call_reservation_terminated', { call_id: callId, reason });
+    // 从未连接的预留结束不是"真实通话结束"：宿主按 had_session=false 只收口投影
+    if (row.conversation_id) {
+      this.deps.eventNotifier?.emit({
+        type: 'ended',
+        call_id: row.id,
+        conversation_id: row.conversation_id,
+        at: new Date().toISOString(),
+        state_version: 2,
+        initiator: reason === 'user_hangup' ? 'user' : 'server',
+        reason,
+        had_session: row.started_at != null
+      });
+    }
     return 'terminated';
   }
 
@@ -215,9 +299,7 @@ export class CallCenter {
       call_id: callId,
       db_status: row ? (ended ? 'ended' : 'active') : 'unknown',
       session_active: sessionActive,
-      // 生命周期重构（复核 20261104 R3）：started_at=WS 会话真实建立的持久事实
-      // （createSession 时 markStarted 写入；建呼预留为 null）。est 不再用
-      // "是否收到 register 通知"猜测"是否建立过通话"——直接查询本权威事实。
+      // started_at=WS 会话真实建立的持久事实（createSession 时 markStarted 写入；建呼预留为 null）
       started_at: row?.started_at ?? null,
       // WS 关闭会先记 ended；取消回收和音频保存仍由现有 settled 工作持有。
       audio_finalized: ended && !sessionActive && !this.retiring.has(callId),
@@ -242,5 +324,6 @@ export class CallCenter {
       session.destroy(reason);
     }
     this.sessions.clear();
+    this.deps.ttsScheduler.setActiveCalls(0);
   }
 }

@@ -10,6 +10,7 @@ import { addCallTurnOutcomeColumn } from './migrations/003-turn-outcome.ts';
 import { createCallInvites } from './migrations/004-call-invites.ts';
 import { addVoiceAssetCompleteness } from './migrations/005-voice-asset-completeness.ts';
 import { CALL_AUDIO_FACTS_SQL } from './migrations/006-call-audio-facts.ts';
+import { MIGRATION_007 } from './migrations/007-call-events-and-segment-playback.ts';
 
 export type SqliteDatabase = Database.Database;
 
@@ -20,7 +21,8 @@ const MIGRATIONS: { version: number; sql?: string; run?: (db: SqliteDatabase) =>
   { version: 3, run: addCallTurnOutcomeColumn },
   { version: 4, run: createCallInvites },
   { version: 5, run: addVoiceAssetCompleteness },
-  { version: 6, sql: CALL_AUDIO_FACTS_SQL }
+  { version: 6, sql: CALL_AUDIO_FACTS_SQL },
+  { version: 7, sql: MIGRATION_007 }
 ];
 
 export function openDatabase(path: string): SqliteDatabase {

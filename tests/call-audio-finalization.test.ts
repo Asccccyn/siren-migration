@@ -5,7 +5,7 @@ import path from 'node:path';
 import { LocalObjectStore } from '@siren/storage';
 import type { CallTurnAudio } from '@siren/contracts';
 import type { CallSession } from '@siren/voice-core';
-import { buildTestApp, waitFor } from './helpers.ts';
+import { buildTestApp, fastHandoffConfig, waitFor } from './helpers.ts';
 
 for (const outcome of ['complete', 'partial', 'empty'] as const) it(`通话媒体收尾：${outcome}，结束会话后仍等待实际保存`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'siren-audio-finalized-'));
@@ -15,7 +15,7 @@ for (const outcome of ['complete', 'partial', 'empty'] as const) it(`通话媒�
   let binaryCount = 0;
   const frames: Array<Record<string, unknown>> = [];
   let session: CallSession | null = null;
-  const siren = await buildTestApp({}, providers => {
+  const siren = await buildTestApp(fastHandoffConfig(), providers => {
     const store = new LocalObjectStore({ rootDir: root, publicBaseUrl: 'http://127.0.0.1:9', signingSecret: 'synthetic-only' });
     const put = store.put.bind(store);
     store.put = async (key, bytes, contentType) => {
@@ -26,12 +26,14 @@ for (const outcome of ['complete', 'partial', 'empty'] as const) it(`通话媒�
       return put(key, bytes, contentType);
     };
     providers.store = store;
-    providers.core = { async *streamReply() { yield { text: '合成测试回复。' }; }, async cancel() {} };
+    // 开场机会话轮不产生正文：本测试只关注用户话轮的回复留档
+    providers.core = { async *streamReply(input: { trigger?: unknown }) { if (input.trigger) return; yield { text: '合成测试回复。' }; }, async cancel() {} };
     providers.realtimeTts = {
       async synthesize() { throw new Error('unexpected batch synthesis'); },
       async *synthesizeStream(_request, signal) {
         if (outcome === 'empty') return;
-        yield { audio: Buffer.alloc(960, 3), sampleRate: 24000 };
+        // 正常结束带完成证据（真实 provider 都会给）；没有证据的 EOF 按 unconfirmed 留档为 partial
+        yield { audio: Buffer.alloc(960, 3), sampleRate: 24000, ...(outcome === 'complete' ? { finish: { completeness: 'complete' as const } } : {}) };
         if (outcome === 'partial') {
           await new Promise<void>(resolve => {
             if (signal?.aborted) resolve();
@@ -54,10 +56,15 @@ for (const outcome of ['complete', 'partial', 'empty'] as const) it(`通话媒�
       bufferedAmount: () => 0, close: () => undefined,
     });
     expect(session).not.toBeNull();
-    session!.handleMessage({ t: 'ready', protocol: 2 });
-    session!.handleMessage({ t: 'start' });
-    session!.handleBinary(Buffer.alloc(640, 1));
-    session!.handleMessage({ t: 'end' });
+    // 协议 v3 握手 + 一个用户回合（说话 → 停顿 → 服务端交棒）
+    session!.handleMessage({ t: 'ready', protocol: 3, capabilities: { continuous_capture: true, playback_cursor: true } });
+    session!.handleMessage({ t: 'capture', event: 'started', capture_id: 'cap_final' });
+    session!.handleMessage({ t: 'media_ready', capture_id: 'cap_final', output: 'ready' });
+    session!.handleMessage({ t: 'input_start', input_id: 'in_1', onset_pos: 0 });
+    for (let i = 0; i < 45; i++) { session!.handleBinary(Buffer.alloc(640, 1)); await new Promise<void>((resolve) => setImmediate(resolve)); }
+    session!.handleMessage({ t: 'voice', input_id: 'in_1', voiced: false, pos: 45 * 320 });
+    for (let i = 0; i < 70; i++) { session!.handleBinary(Buffer.alloc(640)); await new Promise<void>((resolve) => setImmediate(resolve)); }
+    session!.handleMessage({ t: 'voice', input_id: 'in_1', voiced: false, pos: 45 * 320 });
 
     if (outcome === 'partial') await waitFor(() => binaryCount > 0);
     else if (outcome === 'complete') await waitFor(() => archiveStarted);

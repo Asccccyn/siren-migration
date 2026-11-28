@@ -11,7 +11,7 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { SqliteDatabase } from '@siren/storage';
-import { deriveFieldCipher, FieldDecryptionError, CallInvitesRepository } from '@siren/storage';
+import { deriveFieldCipher, FieldDecryptionError, CallEventsRepository, CallInvitesRepository } from '@siren/storage';
 import {
   CallSessionsRepository,
   CallTurnsRepository,
@@ -22,6 +22,7 @@ import {
 import {
   AsyncVoicePipeline,
   CallCenter,
+  CallEventNotifier,
   FillerManager,
   VoiceProfileRegistry,
   VoiceService,
@@ -30,6 +31,7 @@ import {
   type SirenConfig,
   loadConfig
 } from '@siren/voice-core';
+import type { CallEvent } from '@siren/contracts';
 import type { Logger } from '@siren/telemetry';
 import { createLogger } from '@siren/telemetry';
 import { registerAuthHook, normalizeRequestPath } from './auth.ts';
@@ -44,7 +46,7 @@ import { registerWebAuthRoute } from './routes/web-auth.ts';
 import { registerCallWebSocket } from './websocket/call-handler.ts';
 import { registerMcpRoute } from './mcp/server.ts';
 
-export const SIREN_VERSION = '1.1.1';
+export const SIREN_VERSION = '1.2.0';
 
 export interface BuildAppOptions {
   config?: SirenConfig;
@@ -62,6 +64,7 @@ export interface SirenApp {
   voice: VoiceService;
   callCenter: CallCenter;
   providers: ProviderBundle;
+  callEvents: CallEventNotifier;
   dispose(): Promise<void>;
 }
 
@@ -93,19 +96,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
       logger.warn('config_warning', { message: warning });
     }
     if (loaded.loaded === 0) {
-      // 无配置文件时兜底一个内存 profile，保证服务可用
-      profiles.loadSync([
-        {
-          id: 'main',
-          displayName: '他',
-          language: 'zh-CN',
-          provider: providers.active.realtimeTts.startsWith('elevenlabs') ? 'elevenlabs' : 'volc',
-          voiceId: '',
-          defaultEmotion: 'warm',
-          defaultSpeed: 1.0
-        }
-      ]);
-      logger.warn('config_warning', { message: 'config/voices 下无可用 profile，使用内置默认（音色取环境变量）' });
+      // 无配置文件时兜底一个内存 profile：provider 取**实际选中的** TTS provider，不回落到火山。
+      // 本地 provider 的音色必须来自持久的声音档案（recipe），没有档案就明确不可用。
+      const family = providers.active.realtimeTts.split('(')[0].trim();
+      const builtinProvider = family === 'elevenlabs' ? 'elevenlabs' : family === 'mock' ? 'mock' : family === 'volc' ? 'volc' : null;
+      if (builtinProvider) {
+        profiles.loadSync([
+          { id: 'main', displayName: '他', language: 'zh-CN', provider: builtinProvider, voiceId: '', defaultEmotion: 'warm', defaultSpeed: 1.0 }
+        ]);
+        logger.warn('config_warning', { message: `config/voices 下无可用 profile，使用内置默认（provider=${builtinProvider}，音色取环境变量）` });
+      } else {
+        logger.error('voice_profile_missing', { message: `config/voices 下无可用 profile：${family} provider 需要带 recipe 的声音档案，不会回落到其他 provider` });
+      }
     }
   }
 
@@ -123,7 +125,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
   const voice = new VoiceService({
     config,
     logger,
-    asr: providers.asr,
+    // 录音转写走显式配置的批量 provider（不隐式回落到别的 provider）
+    asr: { transcribe: (input) => providers.asrBatch.transcribe(input), createStream: (options, handlers) => providers.asr.createStream(options, handlers) },
     asyncTts: providers.asyncTts,
     core: providers.core,
     store: providers.store,
@@ -131,10 +134,40 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     sessionsRepo,
     turnsRepo,
     profiles,
-    asrName: providers.active.asr,
+    asrName: providers.active.asrBatch ?? providers.active.asr,
     asyncTtsName: providers.active.asyncTts
   });
   const pipeline = new AsyncVoicePipeline(voice);
+
+  // 通话事件（接通/拒接/未接/结束）经全局唯一的投递链送到宿主：复用 core 桥同源地址/凭据。
+  // 宿主未配置（没有 CORE_BASE_URL）时事件只落库不投递；通知失败只记日志，不影响 Siren 自身通话状态。
+  const hostBaseUrl = config.coreBridge === 'http' && config.coreBaseUrl ? config.coreBaseUrl.replace(/\/$/, '') : null;
+  const hostHeaders = (body?: unknown): Record<string, string> => ({
+    ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    ...(config.coreApiToken ? { authorization: `Bearer ${config.coreApiToken}` } : {})
+  });
+  const callEvents = new CallEventNotifier({
+    store: new CallEventsRepository(db),
+    logger,
+    post: hostBaseUrl
+      ? async (event: CallEvent): Promise<'ok' | 'rejected' | 'unreachable'> => {
+          try {
+            const response = await fetch(`${hostBaseUrl}/v1/call-events`, {
+              method: 'POST',
+              headers: hostHeaders(event),
+              body: JSON.stringify(event),
+              signal: AbortSignal.timeout(5000)
+            });
+            if (response.ok) return 'ok';
+            // 4xx=宿主明确拒绝（合同不符）；5xx=宿主暂不可用，稍后重投
+            return response.status >= 500 ? 'unreachable' : 'rejected';
+          } catch (err) {
+            logger.warn('est_call_event_unreachable', { event_id: event.event_id, error: err instanceof Error ? err.message : 'unknown' });
+            return 'unreachable';
+          }
+        }
+      : null
+  });
 
   const callCenter = new CallCenter({
     config,
@@ -142,45 +175,33 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     realtimeAsr: providers.realtimeAsr,
     realtimeTts: providers.realtimeTts,
     core: providers.core,
+    ttsScheduler: providers.ttsScheduler,
     fillers,
     profiles,
     sessionsRepo,
     turnsRepo,
-    asrName: providers.active.asr,
-    ttsName: providers.active.realtimeTts,
+    eventNotifier: callEvents,
+    // 宿主的机会取消入口：用户先开口时取消尚未执行的开场/主动发言机会
+    cancelOpportunity: hostBaseUrl
+      ? async (opportunityId: string): Promise<boolean> => {
+          try {
+            const response = await fetch(`${hostBaseUrl}/v1/call-events/opportunities/${encodeURIComponent(opportunityId)}/cancel`, {
+              method: 'POST',
+              headers: hostHeaders(),
+              signal: AbortSignal.timeout(5000)
+            });
+            if (!response.ok) return false;
+            const body = (await response.json().catch(() => null)) as { cancelled?: unknown } | null;
+            return body?.cancelled === true;
+          } catch {
+            return false; // 取消未确认：机会话轮按普通串行规则继续
+          }
+        }
+      : undefined,
     // 协议②（2026-10-24）：通话用户原声资产化（失败不阻断通话，audio_ref 缺省=纯文本轮）
     userAudio: { assetsRepo, store: providers.store },
-    // F-04（跨仓预审 2026-10-25）：S→E 通话终态同步——Siren 拥有通话生死（linger/
-    //  断线/背压 destroy 都收敛到 onDestroyed），est 的 voice_calls 策略投影由此收口，
-    //  不再依赖浏览器作为唯一结束通知。复用 core 桥同源地址/凭据；通知失败只记日志
-    //  （est 侧 owner 收口仍幂等兜底，Siren 自身状态不受影响）。
-    callLifecycle: config.coreBaseUrl
-      ? (() => {
-          const notify = (path: string, method: 'POST' | 'DELETE', body?: unknown, what: string = path): void => {
-            void fetch(`${config.coreBaseUrl.replace(/\/$/, '')}${path}`, {
-              method,
-              headers: {
-                ...(body ? { 'content-type': 'application/json' } : {}),
-                ...(config.coreApiToken ? { authorization: `Bearer ${config.coreApiToken}` } : {})
-              },
-              body: body ? JSON.stringify(body) : undefined,
-              signal: AbortSignal.timeout(5000)
-            }).then((res) => {
-              if (!res.ok) logger.warn('est_call_lifecycle_rejected', { what, status: res.status });
-            }).catch((err: Error) => logger.warn('est_call_lifecycle_unreachable', { what, error: err.message }));
-          };
-          return {
-            register: (callId, conversationId) => {
-              if (!conversationId) return; // est 立册需要 conversation_id；无上下文通话如实不通知
-              notify('/v1/calls', 'POST', { call_id: callId, conversation_id: conversationId }, 'register');
-            },
-            end: (callId, _conversationId, hadSession) =>
-              // RV02（复审 20261106）：end 通知体携带 had_session 正本事实——宿主据此判定
-              // 是否产生"真实通话结束"事实；预留终止（从未连 WS）不再被误读为真实会话结束。
-              notify(`/v1/calls/${encodeURIComponent(callId)}`, 'DELETE', { had_session: hadSession }, 'end')
-          };
-        })()
-      : undefined
+    asrName: providers.active.asr,
+    ttsName: providers.active.realtimeTts
   });
 
   const app = Fastify({
@@ -220,14 +241,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     },
     fillerEnabled: fillers.available,
     activeCalls: () => callCenter.activeCount,
-    uptimeStart: Date.now()
+    uptimeStart: Date.now(),
+    ttsQueue: () => providers.ttsScheduler.pending(),
+    localTts: providers.localTtsHealth
   });
   registerVoiceMessageRoutes(app, { config, logger, voice, pipeline });
   registerCallSessionRoutes(app, { callCenter });
   // B5/P1（2026-10-24）：来电邀请持久状态 + 服务端过期回收（重启即恢复扫描）
   const invites = new CallInvitesRepository(db);
-  registerCallInviteRoutes(app, { invites });
-  const stopInviteSweeper = startInviteExpirySweeper(invites);
+  registerCallInviteRoutes(app, { invites, callEvents });
+  const stopInviteSweeper = startInviteExpirySweeper(invites, callEvents);
   app.addHook('onClose', async () => stopInviteSweeper());
   // 协议②（2026-10-24）：通话用户原声字节（est 服务间取回；只读）
   // JV-13（联合审计 2026-10-26）：服务间 GET 依赖 ObjectStore.get 本身——
@@ -248,7 +271,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     corsOrigins: config.corsOrigins
   });
 
-  // 根路径 = 唯一入口（一个网址，页内三标签）：注入显示名（身份映射，真实称呼在 .env）
+  // 启动补投：上次进程里未送达宿主的通话事件
+  callEvents.flushUndelivered();
+
+  // 根路径 = 唯一入口（一个网址，页内两个标签：语音信箱、异步语音）：注入显示名（身份映射，真实称呼在 .env）
+  // 实时通话的正式入口在宿主页面（estómago），本服务不再自带第二套通话客户端
   const voiceboxHtml = join(config.webDir, 'voicebox.html');
   app.get('/', async (_request, reply) => {
     if (existsSync(voiceboxHtml)) {
@@ -292,12 +319,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     voice,
     callCenter,
     providers,
+    callEvents,
     dispose: async () => {
+      callEvents.stop();
       const settled = callCenter.shutdown();
       try {
         await app.close();
       } finally {
         await settled;
+        await callEvents.settled();
         providers.dispose?.();
         if (db.open) db.close();
       }

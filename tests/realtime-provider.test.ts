@@ -15,13 +15,13 @@ describe('CascadeRealtimeProvider（P1-1 Provider 边界）', () => {
     expect(cascade.outputSampleRate).toBe(24000);
     expect(cascade.tts).toBe(tts);
 
-    // ASR 会话经边界创建（partial/final 可用）
-    const partials: string[] = [];
-    const stream = await cascade.createStream({}, { onPartial: (t) => partials.push(t) });
+    // ASR 会话经边界创建（结果快照/终稿可用）
+    const snapshots: string[] = [];
+    const stream = await cascade.createStream({}, { onResult: (update) => snapshots.push(update.text) });
     stream.feed(Buffer.alloc(640, 1));
     const result = await stream.end();
     expect(result.text).toBe('你好。');
-    expect(partials.length).toBeGreaterThan(0);
+    expect(snapshots.length).toBeGreaterThan(0);
 
     // 自定义采样率契约生效
     const custom = new CascadeRealtimeProvider({
@@ -39,12 +39,12 @@ describe('CascadeRealtimeProvider（P1-1 Provider 边界）', () => {
     const harness = buildSessionHarness({});
     harness.session.handleMessage({
       t: 'ready',
-      protocol: 2,
-      capabilities: { playback_drain: true, stream_identity: true }
+      protocol: 3,
+      capabilities: { continuous_capture: true, playback_cursor: true }
     });
     const ready = harness.texts().find((m) => m.t === 'ready');
     expect(ready).toMatchObject({
-      protocol: 2,
+      protocol: 3,
       audio: { input_rate: 16000, output_rate: 24000, format: 'pcm16' }
     });
     // ready 后仍然回当前 state

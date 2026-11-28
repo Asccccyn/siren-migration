@@ -9,10 +9,17 @@
  *
  * 每次 talk 创建新 session（Siren 的 PrebufferedAsrSession 负责句首保护）。
  * 音频按 100ms 聚批上行（官方建议 100-200ms/包）。
+ *
+ * 结果上报（协议 v3）：每一帧服务端结果整理成一次**分句快照**——
+ * - `utterances[].definite=true` 的分句已固定，以 start_time 为分句身份（服务端跨帧重发同一条时
+ *   身份相同，不会重复拼接；真实重复说出的话 start_time 不同，都会保留）；
+ * - 本帧 `result.text` 减去本帧固定分句文本，余下的是未固定尾部（替换语义）。
+ *   这个算法与 result_type 无关：`single`（现网在用）每帧只带回新分句，`full` 每帧带回全部分句。
  */
 import { randomUUID } from 'node:crypto';
 import {
   ProviderError,
+  type AsrSegment,
   type AsrStream,
   type AsrStreamHandlers,
   type StreamAsrOptions,
@@ -31,7 +38,7 @@ import {
 
 /** 100ms @16k PCM16 = 3200 字节 */
 const FEED_BATCH_BYTES = 3200;
-/** end() 后等待 final 的兜底超时 */
+/** end() 后等待 final 的兜底超时；超时采用最后稳定结果并如实标记 degraded */
 const FINAL_TIMEOUT_MS = 5000;
 
 interface PendingFinal {
@@ -60,12 +67,12 @@ export class VolcStreamAsrProvider implements StreamAsrProvider {
     });
     socket.once('error', (error) => session.handleError(error));
     socket.once('close', () => session.handleClose());
-    // 首帧 full client request（options 的 language / profile uid 进入请求；
-    // language 仅多语种端点携带，由协议层判断）
+    // 首帧 full client request（options 的 language / profile uid / 热词进入请求）
     socket.send(
       buildFullRequest(this.config, requestId, {
         language: options.language,
-        uid: options.profile ? `siren:${options.profile.id}` : 'siren'
+        uid: options.profile ? `siren:${options.profile.id}` : 'siren',
+        hotwords: options.hotwords
       })
     );
     return session;
@@ -100,10 +107,14 @@ class VolcAsrSession implements AsrStream {
   private ended = false;
   private aborted = false;
   private pendingFinal: PendingFinal | null = null;
-  private lastPartialText = '';
-  private lastFinalText = '';
-  /** F13：已提交 definite 分句的 start_time 身份集合（代替文字后缀匹配去重） */
-  private readonly committedUtterances = new Set<string>();
+  /** 已固定分句（按到达顺序），key=start_time */
+  private readonly definite: AsrSegment[] = [];
+  private readonly definiteKeys = new Set<string>();
+  /** 最近一帧里超出固定分句的未固定文本 */
+  private lastTail = '';
+  private lastSnapshotText = '';
+  /** 是否收到过服务端的末包（负序号）结果：没收到就断开，终稿只是最后稳定结果 */
+  private sawFinalFrame = false;
   private feedBatch: Buffer[] = [];
   private feedBatchBytes = 0;
 
@@ -127,7 +138,7 @@ class VolcAsrSession implements AsrStream {
 
   end(): Promise<TranscriptResult> {
     if (this.ended) {
-      return Promise.resolve(this.buildResult());
+      return Promise.resolve(this.buildResult('final'));
     }
     this.ended = true;
     this.flushFeed();
@@ -139,10 +150,10 @@ class VolcAsrSession implements AsrStream {
     }
     return new Promise<TranscriptResult>((resolve, reject) => {
       const timer = setTimeout(() => {
-        // 超时降级：采用最新稳定结果（规范第 23 节策略的兜底）
+        // 等终稿超时：采用最后稳定结果，但如实标记 degraded（不是完整听取）
         this.pendingFinal = null;
         this.cleanup();
-        resolve(this.buildResult());
+        resolve(this.buildResult('degraded'));
       }, FINAL_TIMEOUT_MS);
       this.pendingFinal = { resolve, reject, timer };
     });
@@ -172,37 +183,39 @@ class VolcAsrSession implements AsrStream {
   } | { kind: 'error'; code: number; message: string }): void {
     if (this.aborted) return;
     if (frame.kind === 'error') {
-      const error = new ProviderError(
-        'asr_failed',
-        'volc-asr',
-        `asr error code=${frame.code} ${frame.message}`
-      );
+      const error = new ProviderError('asr_failed', 'volc-asr', `asr error code=${frame.code} ${frame.message}`);
       this.handlers.onError?.(error);
       this.failPending(error);
       this.cleanup();
       return;
     }
-    const utterances = frame.payload.result?.utterances ?? [];
-    // partial 可重复更新（覆盖式）；final（definite=true）只提交一次且不重复拼接。
-    // F13：按 start_time 识别重传——两次真实说出的相同话语时间戳不同，都会保留；
-    // 服务端跨帧重发同一分句时 start_time 相同，只提交一次
-    for (const utterance of utterances) {
+    const result = frame.payload.result;
+    // 本帧出现的全部固定分句文本（含被识别为重发的）
+    const frameDefiniteAll: string[] = [];
+    // 固定分句：按 start_time 身份去重（服务端跨帧重发同一条分句时身份相同）
+    for (const utterance of result?.utterances ?? []) {
       if (!utterance.definite || !utterance.text) continue;
-      if (typeof utterance.start_time === 'number') {
-        const key = `${utterance.start_time}|${utterance.text}`;
-        if (this.committedUtterances.has(key)) continue;
-        this.committedUtterances.add(key);
-        this.lastFinalText += utterance.text;
-      } else if (!this.lastFinalText.endsWith(utterance.text)) {
-        // 无时间戳兜底：沿用后缀防重（同帧/紧邻重发）
-        this.lastFinalText += utterance.text;
+      frameDefiniteAll.push(utterance.text);
+      // 没有 start_time 的分句没有稳定身份：只能识别"紧邻的重发"（与上一条已固定分句完全相同）
+      const key = typeof utterance.start_time === 'number' ? `s${utterance.start_time}` : `n${this.definite.length}`;
+      if (typeof utterance.start_time !== 'number' && this.definite.at(-1)?.text === utterance.text) continue;
+      if (this.definiteKeys.has(key)) {
+        const existing = this.definite.find((segment) => segment.key === key);
+        if (existing && existing.text !== utterance.text) existing.text = utterance.text; // 同身份的修正
+        continue;
       }
+      this.definiteKeys.add(key);
+      this.definite.push({
+        key,
+        text: utterance.text,
+        definite: true,
+        ...(typeof utterance.start_time === 'number' ? { startMs: utterance.start_time } : {}),
+        ...(typeof utterance.end_time === 'number' ? { endMs: utterance.end_time } : {})
+      });
     }
-    const interim = frame.payload.result?.text ?? '';
-    if (interim && !this.lastFinalText.endsWith(interim)) {
-      this.lastPartialText = interim;
-      this.handlers.onPartial?.(interim);
-    }
+    this.lastTail = tailOf(result?.text ?? '', this.definite.map((segment) => segment.text).join(''), frameDefiniteAll.join(''));
+    this.emitSnapshot();
+    if (frame.isLast) this.sawFinalFrame = true;
     if (this.ended && frame.isLast) {
       this.settlePending();
     }
@@ -217,7 +230,28 @@ class VolcAsrSession implements AsrStream {
 
   handleClose(): void {
     if (this.aborted) return;
+    // 没等到末包就断开：已有的文字可用，但不是 provider 给出的终稿
+    if (this.pendingFinal && !this.sawFinalFrame) {
+      const pending = this.pendingFinal;
+      this.pendingFinal = null;
+      clearTimeout(pending.timer);
+      this.cleanup();
+      pending.resolve(this.buildResult('degraded'));
+      return;
+    }
     this.settlePending();
+  }
+
+  /** 一次结果快照：已固定分句 + 未固定尾部 */
+  private emitSnapshot(): void {
+    const definiteText = this.definite.map((segment) => segment.text).join('');
+    const tail = this.lastTail;
+    const snapshotText = definiteText + tail;
+    if (snapshotText === this.lastSnapshotText) return;
+    this.lastSnapshotText = snapshotText;
+    const segments: AsrSegment[] = [...this.definite.map((segment) => ({ ...segment }))];
+    if (tail) segments.push({ key: 'tail', text: tail, definite: false });
+    this.handlers.onResult?.({ segments, text: snapshotText });
   }
 
   private flushFeed(): void {
@@ -238,7 +272,7 @@ class VolcAsrSession implements AsrStream {
     const pending = this.pendingFinal;
     this.pendingFinal = null;
     this.cleanup();
-    pending.resolve(this.buildResult());
+    pending.resolve(this.buildResult('final'));
   }
 
   private failPending(error: unknown): void {
@@ -249,9 +283,17 @@ class VolcAsrSession implements AsrStream {
     pending.reject(error);
   }
 
-  private buildResult(): TranscriptResult {
-    const text = (this.lastFinalText || this.lastPartialText).trim();
-    return { text, language: this.options.language ?? 'zh-CN', durationMs: 0 };
+  private buildResult(finality: 'final' | 'degraded'): TranscriptResult {
+    const tail = this.lastTail;
+    const segments: AsrSegment[] = [...this.definite.map((segment) => ({ ...segment }))];
+    if (tail) segments.push({ key: 'tail', text: tail, definite: true });
+    return {
+      text: (this.definite.map((segment) => segment.text).join('') + tail).trim(),
+      language: this.options.language ?? 'zh-CN',
+      durationMs: 0,
+      finality,
+      segments
+    };
   }
 
   private cleanup(): void {
@@ -267,4 +309,16 @@ class VolcAsrSession implements AsrStream {
     }
     this.logger?.debug('volc_asr_session_closed', { reqid: this.requestId });
   }
+}
+
+/**
+ * 本帧 text 里超出固定分句的部分（未固定尾部）。
+ * 先按"全部固定分句"剥离（全量模式，或重发已固定内容的帧），再按"本帧固定分句"剥离
+ * （增量模式：text 只含本帧新内容）。都对不上时整段视为未固定内容——宁可多报草稿，不丢字。
+ */
+function tailOf(text: string, allDefinite: string, frameDefinite: string): string {
+  if (!text) return '';
+  if (allDefinite && text.startsWith(allDefinite)) return text.slice(allDefinite.length);
+  if (frameDefinite && text.startsWith(frameDefinite)) return text.slice(frameDefinite.length);
+  return text;
 }

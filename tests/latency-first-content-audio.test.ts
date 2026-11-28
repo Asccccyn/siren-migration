@@ -2,7 +2,7 @@
  * C11：filler 不计正文首音。
  * - LatencyTracker：first_content_audio_ms 只看首个正文（非 filler）音频；
  *   只有 filler 时为 null（不虚构），历史口径 total_first_audio_ms 保留
- * - ReplyPipeline：filler 帧与正文帧分别标记；经 CallSession 全链路验证 metrics 帧
+ * - 输出引擎（协议 v3）：filler 帧与正文帧分别标记；经 CallSession 全链路验证 metrics 帧
  * - call_turns：first_audio_ms / first_content_audio_ms 两列落库（迁移 002）
  */
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -10,11 +10,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LatencyTracker } from '@siren/telemetry';
-import { CallSessionsRepository, CallTurnsRepository, openDatabase } from '@siren/storage';
-import { FillerManager, type SirenConfig } from '@siren/voice-core';
+import { FillerManager } from '@siren/voice-core';
 import type { TtsProvider } from '@siren/contracts';
 import { ProviderError } from '@siren/contracts';
-import { buildSessionHarness, silentLogger, testConfig, waitFor } from './helpers.ts';
+import { silentLogger } from './helpers.ts';
+import { destroyRigSessions, framesOf, say, setup, until } from './v3-helpers.ts';
 
 const scratch: string[] = [];
 afterEach(async () => { for (const dir of scratch.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -45,8 +45,8 @@ function slowContentTts(contentDelayMs: number): TtsProvider {
 
 function neverContentTts(): TtsProvider {
   return {
-    // eslint-disable-next-line require-yield -- filler 后正文 TTS 失败（无任何正文音频）
     // B6：延迟 150ms 再失败——filler(0ms) 先播；立即失败会按新规约取消候选 filler
+    // eslint-disable-next-line require-yield -- filler 后正文 TTS 失败（无任何正文音频）
     synthesizeStream: async function* (): AsyncGenerator<{ audio: Buffer; sampleRate: number }> {
       await new Promise((resolve) => setTimeout(resolve, 150));
       throw new ProviderError('tts_failed', 'controlled', 'content tts down');
@@ -106,40 +106,18 @@ describe('LatencyTracker：first_content_audio_ms 独立口径（C11）', () => 
   });
 });
 
-describe('ReplyPipeline 全链路：filler 帧不占正文首音（C11）', () => {
-  async function runTurn(options: { tts: TtsProvider; config?: SirenConfig }) {
-    // B6：filler 默认延迟 2000ms；本套验证 filler 计量口径——未显式指定阈值时一律 0（立即插播）
-    const merged = { ...testConfig(), ...options.config } as SirenConfig;
-    merged.fillerDelayMs = options.config?.fillerDelayMs ?? 0;
-    options.config = merged;
+describe('输出引擎全链路：filler 帧不占正文首音（C11）', () => {
+  afterEach(() => destroyRigSessions());
+
+  async function runTurn(options: { tts: TtsProvider }) {
     const fillers = await fillersWithOneClip();
-    const db = openDatabase(':memory:');
-    const turnsRepo = new CallTurnsRepository(db);
-    const sessionsRepo = new CallSessionsRepository(db);
-    // call_turns.call_id 外键指向 call_sessions：先落会话行
-    sessionsRepo.insert({
-      id: 'call-test-1',
-      conversation_id: 'conv-test',
-      voice_profile: 'main',
-      started_at: null,
-      ended_at: null,
-      status: 'active',
-      asr_provider: 'mock',
-      tts_provider: 'mock',
-      created_at: Date.now()
-    });
-    const harness = buildSessionHarness({ tts: options.tts, fillers, turnsRepo, sessionsRepo, config: options.config });
-    try {
-      harness.session.handleMessage({ t: 'start' });
-      harness.session.handleBinary(Buffer.alloc(3200, 0));
-      harness.session.handleMessage({ t: 'end' });
-      await waitFor(() => harness.texts().some((m) => m.t === 'metrics'), 8000);
-      const metrics = (harness.texts().filter((m) => m.t === 'metrics').at(-1) as { metrics: Record<string, unknown> }).metrics;
-      return { metrics, rows: turnsRepo.listByCall('call-test-1') };
-    } finally {
-      harness.session.destroy('test');
-      db.close();
-    }
+    const rig = setup({ tts: options.tts, fillers, config: { FILLER_DELAY_MS: '0' }, withEvents: false });
+    await rig.client.connect();
+    const id = await say(rig.client, 'in_1');
+    await rig.client.settleResponse(id); // metrics 随话轮落库一并下发
+    await until(() => framesOf(rig.h, 'metrics').some((frame) => frame.metrics), 8000, 'metrics');
+    const metrics = framesOf(rig.h, 'metrics').at(-1)!.metrics as Record<string, unknown>;
+    return { metrics, rows: rig.client.turnRows() };
   }
 
   it('filler 后正文：metrics 与 call_turns 两列都有值且 filler 首音 ≤ 正文首音', async () => {
@@ -150,18 +128,18 @@ describe('ReplyPipeline 全链路：filler 帧不占正文首音（C11）', () =
     expect(metrics.total_first_audio_ms as number).toBeLessThanOrEqual(metrics.first_content_audio_ms as number);
     // 落库（迁移 002 后的两列）
     expect(rows).toHaveLength(1);
-    expect(rows[0].first_audio_ms).not.toBeNull();
-    expect(rows[0].first_content_audio_ms).not.toBeNull();
-    expect(rows[0].first_audio_ms!).toBeLessThanOrEqual(rows[0].first_content_audio_ms!);
+    expect(rows[0]!.first_audio_ms).not.toBeNull();
+    expect(rows[0]!.first_content_audio_ms).not.toBeNull();
+    expect(rows[0]!.first_audio_ms!).toBeLessThanOrEqual(rows[0]!.first_content_audio_ms!);
   });
 
   it('只有 filler（正文 TTS 失败）：first_content_audio_ms=null 且 first_audio_ms 有值', async () => {
-    const { metrics, rows } = await runTurn({ tts: neverContentTts() }); // B6：不显式传 config——runTurn 缺省含 fillerDelayMs=0
+    const { metrics, rows } = await runTurn({ tts: neverContentTts() });
     expect(metrics.filler_played).toBe(true);
     expect(metrics.total_first_audio_ms).not.toBeNull(); // filler 计入历史口径
     expect(metrics.first_content_audio_ms).toBeNull(); // 没有正文音频，不虚构
     expect(rows).toHaveLength(1);
-    expect(rows[0].first_audio_ms).not.toBeNull();
-    expect(rows[0].first_content_audio_ms).toBeNull();
+    expect(rows[0]!.first_audio_ms).not.toBeNull();
+    expect(rows[0]!.first_content_audio_ms).toBeNull();
   });
 });

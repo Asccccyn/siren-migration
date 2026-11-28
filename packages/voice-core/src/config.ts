@@ -31,6 +31,8 @@ export interface SirenConfig {
 
   providers: {
     asr: string;
+    /** 录音（语音条）转写用的 provider；缺省跟随 ASR_PROVIDER 的同族批量实现 */
+    asrBatch: string | null;
     asyncTts: string;
     realtimeTts: string;
   };
@@ -51,12 +53,35 @@ export interface SirenConfig {
     voiceId: string;
     httpTimeoutMs: number;
   };
+  /** 腾讯云实时语音识别（候选 ASR provider；与火山凭据互不相通） */
+  tencent: {
+    appId: string;
+    secretId: string;
+    secretKey: string;
+    wsUrl: string;
+    /** 热词表 id（腾讯控制台创建）；为空=不使用表级热词 */
+    hotwordId: string;
+    engineModelType: string;
+    connectTimeoutMs: number;
+  };
   elevenlabs: {
     apiKey: string;
     voiceId: string;
     modelId: string;
     baseUrl: string;
     timeoutMs: number;
+  };
+  /** 本机推理 TTS 服务（独立进程；只经 127.0.0.1） */
+  localTts: {
+    baseUrl: string;
+    /** WebSocket 合成入口（同一服务的正式事件接口；只经本机回环地址） */
+    wsUrl: string;
+    /** 服务实现的代码 commit 与模型 revision（写入声音档案 recipe 与资产来源） */
+    serverRevision: string;
+    modelRevision: string;
+    connectTimeoutMs: number;
+    /** 本地推理槽总数（语音条、电话片段、声音设计、试音共用） */
+    slots: number;
   };
   r2: {
     accountId: string;
@@ -75,31 +100,58 @@ export interface SirenConfig {
   mailboxName: string;
 
   fillerEnabled: boolean;
-  /** B6：filler 延迟阈值 ms——正文首音在阈值内到达则不插（默认 2000） */
+  /** filler 延迟阈值 ms——正文首音在阈值内到达则不插（默认 2000） */
   fillerDelayMs: number;
-  partialGraceMs: number;
   callTokenTtlS: number;
-  /** 客户端 playback_drained ACK 超时（P0-4，0 = 不等待） */
-  playbackDrainTimeoutMs: number;
   /** A11 柔性挂断 linger（2026-10-24）：模型挂断意图→正文 drain 后的等待窗口，
-   *  新用户输入取消；0 = drain 后立即结束。默认 15s 为产品试验值（CallHome 作者
-   *  数值仅参考，非她裁定）。 */
+   *  新用户输入取消；0 = drain 后立即结束。默认 15s 为产品试验值。只用于模型主动结束；
+   *  用户挂断是硬终结，不经过 linger。 */
   hangupLingerMs: number;
-  /** 客户端 jitter buffer 建议（ready 帧下发） */
-  jitterBufferMs: number;
+  /** 客户端 playback_drained ACK 超时（0 = 不等待）；仅模型软结束的 drain 判定使用 */
+  playbackDrainTimeoutMs: number;
+  /** WS 握手后等待客户端报告媒体就绪的上限；超时=媒体未能建立，通话失败收口 */
+  mediaReadyTimeoutMs: number;
   signedUrlTtlS: number;
   maxUploadBytes: number;
   wsMaxPayloadBytes: number;
   prebufferMaxBytes: number;
-  /** 单轮上行音频预算（S1011-025） */
-  maxTurnAudioBytes: number;
-  /** 全局并发通话上限（S1011-025） */
   maxConcurrentCalls: number;
-  vad: {
-    confirmMs: number;
-    minSpeechMs: number;
-    endSilenceMs: number;
-    rmsRatio: number;
+  /**
+   * 语音升级统一预算（单位见各字段）。S/E/O 之间共享的数值由 S 在 ready 帧下发，
+   * 宿主与前端不再各自硬编码。
+   */
+  realtime: {
+    /** 采集保护：前置环形缓存（ms）。覆盖"客户端起声确认窗 + 信令时延 + 起声前的引导音" */
+    capturePreRollMs: number;
+    /** 交到 ASR 的音频从起声点之前多少 ms 开始（补回软起音的音头） */
+    onsetLeadInMs: number;
+    /** 一个用户回合的最大音频（字节；16k PCM16）。沿用原单轮 5 分钟预算 */
+    inputMaxAudioBytes: number;
+    /** 客户端起声参数（声学判定，不是发送定时器） */
+    vad: { confirmMs: number; shortBurstMs: number; unvoicedAfterMs: number };
+    /** ASR：建连超时 / 等终稿上限 / 静音多久释放识别流 / 单条识别流软硬上限（ms） */
+    asr: { connectTimeoutMs: number; finalWaitMs: number; idleRollMs: number; streamSoftMaxMs: number; streamHardMaxMs: number };
+    /** 交棒控制器：判定组件 none=仅计时（耐心退化）；完整/不确定的静音阈值；空草稿作废（ms） */
+    handoff: {
+      judge: 'none' | 'rules';
+      completeSilenceMs: number;
+      uncertainSilenceMs: number;
+      emptyCancelMs: number;
+      /** 语义判定不可用时的界面状态（如实显示退化） */
+      degraded: boolean;
+    };
+    /** 文本分段：软目标/硬上限（字符）、待合成片段积压上限 */
+    segments: { softChars: number; maxChars: number; maxPending: number };
+    /** 输出预算：单段最大音频、客户端未播 PCM 高/低水位、单段最大输入字符（ms / 字符） */
+    output: { segmentMaxAudioMs: number; pcmHighWaterMs: number; pcmLowWaterMs: number; segmentMaxInputChars: number };
+    /** TTS 调度：排队等待期限、推理执行期限（ms；分别计量） */
+    tts: { queueTimeoutMs: number; runTimeoutMs: number };
+    /** 播放：无进展看门狗（ms；暂停期间冻结，仅客户端使用） */
+    playbackNoProgressMs: number;
+    /** 环境观察：汇总窗口/最大窗口（秒）、观察有效期（秒） */
+    environment: { enabled: boolean; windowS: number; maxWindowS: number; ttlS: number };
+    /** 通话内主动发言：合格空闲多久开放一次机会（ms） */
+    proactiveIdleMs: number;
   };
   ws: {
     heartbeatIntervalMs: number;
@@ -182,6 +234,7 @@ function resolveProviderSections(env: EnvSource) {
   return {
     providers: {
       asr: env.ASR_PROVIDER ?? 'volc',
+      asrBatch: env.ASR_BATCH_PROVIDER?.trim() || null,
       asyncTts: env.ASYNC_TTS_PROVIDER ?? 'volc',
       realtimeTts: env.REALTIME_TTS_PROVIDER ?? 'volc'
     },
@@ -207,12 +260,31 @@ function resolveProviderSections(env: EnvSource) {
       voiceId: env.VOLC_VOICE_ID ?? '',
       httpTimeoutMs: num(env, 'VOLC_HTTP_TIMEOUT_MS', 15000)
     },
+    tencent: {
+      appId: (env.TENCENT_ASR_APP_ID ?? '').trim(),
+      secretId: (env.TENCENT_ASR_SECRET_ID ?? '').trim(),
+      secretKey: (env.TENCENT_ASR_SECRET_KEY ?? '').trim(),
+      wsUrl: env.TENCENT_ASR_WS_URL ?? 'wss://asr.cloud.tencent.com/asr/v2',
+      hotwordId: (env.TENCENT_ASR_HOTWORD_ID ?? '').trim(),
+      // 16k_zh=中文普通话 16k 引擎模型（实时语音识别）
+      engineModelType: env.TENCENT_ASR_ENGINE_MODEL ?? '16k_zh',
+      connectTimeoutMs: num(env, 'TENCENT_ASR_CONNECT_TIMEOUT_MS', 5000)
+    },
     elevenlabs: {
       apiKey: env.ELEVENLABS_API_KEY ?? '',
       voiceId: env.ELEVENLABS_VOICE_ID ?? '',
       modelId: env.ELEVENLABS_MODEL_ID ?? 'eleven_multilingual_v2',
       baseUrl: env.ELEVENLABS_BASE_URL ?? 'https://api.elevenlabs.io',
       timeoutMs: num(env, 'ELEVENLABS_TIMEOUT_MS', 30000)
+    },
+    localTts: {
+      baseUrl: (env.LOCAL_TTS_URL ?? 'http://127.0.0.1:8793').replace(/\/$/, ''),
+      wsUrl: (env.LOCAL_TTS_WS_URL ?? 'ws://127.0.0.1:8794').replace(/\/$/, ''),
+      serverRevision: (env.LOCAL_TTS_SERVER_REVISION ?? '').trim(),
+      modelRevision: (env.LOCAL_TTS_MODEL_REVISION ?? '').trim(),
+      connectTimeoutMs: num(env, 'LOCAL_TTS_CONNECT_TIMEOUT_MS', 5000),
+      // 一个模型实例、一个全局推理槽；调大前必须先证明服务端真有并发能力
+      slots: Math.max(1, num(env, 'LOCAL_TTS_SLOTS', 1))
     },
     r2: {
       accountId: env.R2_ACCOUNT_ID?.trim() ?? '',
@@ -241,28 +313,70 @@ function resolveCoreSection(env: EnvSource) {
 
 /** 实时链路可调参数段（规范第 47 节第 14 条：全部配置化） */
 function resolveRealtimeTunables(env: EnvSource) {
+  const judge: 'none' | 'rules' = (env.HANDOFF_JUDGE ?? 'rules').trim() === 'none' ? 'none' : 'rules';
   return {
     fillerEnabled: bool(env, 'FILLER_ENABLED', false),
     fillerDelayMs: Math.max(0, num(env, 'FILLER_DELAY_MS', 2000)),
-    partialGraceMs: num(env, 'PARTIAL_GRACE_MS', 450),
     callTokenTtlS: num(env, 'CALL_TOKEN_TTL_S', 120),
     playbackDrainTimeoutMs: num(env, 'PLAYBACK_DRAIN_TIMEOUT_MS', 4000),
+    mediaReadyTimeoutMs: num(env, 'MEDIA_READY_TIMEOUT_MS', 20000),
     hangupLingerMs: num(env, 'HANGUP_LINGER_MS', 15_000),
     signedUrlTtlS: num(env, 'SIGNED_URL_TTL_S', 3600),
     maxUploadBytes: num(env, 'MAX_UPLOAD_MB', 25) * 1024 * 1024,
     wsMaxPayloadBytes: num(env, 'WS_MAX_PAYLOAD_MB', 2) * 1024 * 1024,
     prebufferMaxBytes: num(env, 'PREBUFFER_MAX_BYTES', 1024 * 1024),
-    // S1011-025：成本边界——单轮上行音频预算（默认 5 分钟 16k PCM）与全局并发通话上限
-    maxTurnAudioBytes: num(env, 'MAX_TURN_AUDIO_MB', 9.152) * 1024 * 1024,
     maxConcurrentCalls: num(env, 'MAX_CONCURRENT_CALLS', 8),
-    vad: {
-      confirmMs: num(env, 'VAD_CONFIRM_MS', 200),
-      minSpeechMs: num(env, 'VAD_MIN_SPEECH_MS', 400),
-      endSilenceMs: num(env, 'VAD_END_SILENCE_MS', 700),
-      rmsRatio: num(env, 'VAD_RMS_RATIO', 4)
+    realtime: {
+      // 500ms 是执行稿初值；这里取 1200ms：要同时盖住客户端 200ms 起声确认窗与手机经隧道的信令时延，
+      // 否则"起声确认 + input_start 在途"期间的音头会被环形缓存淘汰。
+      capturePreRollMs: num(env, 'CAPTURE_PREROLL_MS', 1200),
+      onsetLeadInMs: num(env, 'CAPTURE_ONSET_LEADIN_MS', 300),
+      inputMaxAudioBytes: Math.round(num(env, 'MAX_TURN_AUDIO_MB', 9.152) * 1024 * 1024),
+      vad: {
+        confirmMs: num(env, 'VAD_CONFIRM_MS', 200),
+        shortBurstMs: num(env, 'VAD_SHORT_BURST_MS', 80),
+        unvoicedAfterMs: num(env, 'VAD_UNVOICED_AFTER_MS', 300)
+      },
+      asr: {
+        connectTimeoutMs: num(env, 'ASR_CONNECT_TIMEOUT_MS', 2500),
+        finalWaitMs: num(env, 'ASR_FINAL_WAIT_MS', 5500),
+        idleRollMs: num(env, 'ASR_IDLE_ROLL_MS', 12000),
+        streamSoftMaxMs: num(env, 'ASR_STREAM_SOFT_MAX_MS', 55000),
+        streamHardMaxMs: num(env, 'ASR_STREAM_HARD_MAX_MS', 110000)
+      },
+      handoff: {
+        // rules=没有语义判定组件时的耐心退化规则（显式等待/未完成不强发，其余按保守静音阈值）；
+        // none=只按静音阈值计时。本构建没有接入语义判定组件，恒为退化模式，界面如实显示。
+        judge,
+        completeSilenceMs: num(env, 'HANDOFF_COMPLETE_SILENCE_MS', 3000),
+        uncertainSilenceMs: num(env, 'HANDOFF_UNCERTAIN_SILENCE_MS', 8000),
+        emptyCancelMs: num(env, 'HANDOFF_EMPTY_CANCEL_MS', 2000),
+        degraded: true
+      },
+      segments: {
+        softChars: num(env, 'SEGMENT_SOFT_CHARS', 40),
+        maxChars: num(env, 'SEGMENT_MAX_CHARS', 120),
+        maxPending: num(env, 'SEGMENT_MAX_PENDING', 60)
+      },
+      output: {
+        segmentMaxAudioMs: num(env, 'SEGMENT_MAX_AUDIO_MS', 30000),
+        pcmHighWaterMs: num(env, 'PCM_HIGH_WATER_MS', 15000),
+        pcmLowWaterMs: num(env, 'PCM_LOW_WATER_MS', 5000),
+        segmentMaxInputChars: num(env, 'SEGMENT_MAX_INPUT_CHARS', 400)
+      },
+      tts: {
+        queueTimeoutMs: num(env, 'TTS_QUEUE_TIMEOUT_MS', 30000),
+        runTimeoutMs: num(env, 'TTS_RUN_TIMEOUT_MS', 60000)
+      },
+      playbackNoProgressMs: num(env, 'PLAYBACK_NO_PROGRESS_MS', 15000),
+      environment: {
+        enabled: bool(env, 'ENVIRONMENT_ENABLED', false),
+        windowS: num(env, 'ENVIRONMENT_WINDOW_S', 20),
+        maxWindowS: num(env, 'ENVIRONMENT_MAX_WINDOW_S', 40),
+        ttlS: num(env, 'ENVIRONMENT_TTL_S', 60)
+      },
+      proactiveIdleMs: num(env, 'PROACTIVE_IDLE_MS', 20000)
     },
-    /** 客户端 jitter buffer 建议（ready 帧下发；S1011-015 消费链补全） */
-    jitterBufferMs: num(env, 'JITTER_BUFFER_MS', 350),
     ws: {
       heartbeatIntervalMs: 30000,
       maxBufferedBytes: 8 * 1024 * 1024
@@ -331,4 +445,44 @@ export function assertProductionReadiness(config: SirenConfig): ProductionReadin
     mock.push('TTS provider=mock 不允许出现在生产环境');
   }
   return { security, mock };
+}
+
+/**
+ * 本地 TTS 配置校验：选了 local 就必须配置完整，缺项明确失败——不得回落到默认 provider。
+ * 返回空数组=配置可用。
+ */
+export function localTtsConfigurationIssues(config: SirenConfig): string[] {
+  if (config.providers.asyncTts !== 'local' && config.providers.realtimeTts !== 'local') return [];
+  const issues: string[] = [];
+  const { localTts } = config;
+  let host = '';
+  try {
+    host = new URL(localTts.baseUrl).hostname;
+  } catch {
+    issues.push('LOCAL_TTS_URL 不是合法 URL');
+  }
+  if (host && !['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) {
+    issues.push(`LOCAL_TTS_URL 必须绑定本机回环地址（当前 ${host}）：浏览器与手机不直接连接本地模型`);
+  }
+  try {
+    const wsHost = new URL(localTts.wsUrl).hostname;
+    if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(wsHost)) {
+      issues.push(`LOCAL_TTS_WS_URL 必须绑定本机回环地址（当前 ${wsHost}）`);
+    }
+  } catch {
+    issues.push('LOCAL_TTS_WS_URL 不是合法 URL');
+  }
+  if (!localTts.serverRevision) issues.push('LOCAL_TTS_SERVER_REVISION 未配置：本地服务代码 commit 必须显式锁定');
+  if (!localTts.modelRevision) issues.push('LOCAL_TTS_MODEL_REVISION 未配置：模型 revision 必须显式锁定');
+  return issues;
+}
+
+/** 腾讯 ASR 配置校验（选了 tencent 才检查；缺项明确报出，不静默换 provider）。 */
+export function tencentAsrConfigurationIssues(config: SirenConfig): string[] {
+  if (config.providers.asr !== 'tencent') return [];
+  const issues: string[] = [];
+  if (!config.tencent.appId) issues.push('TENCENT_ASR_APP_ID 未配置');
+  if (!config.tencent.secretId) issues.push('TENCENT_ASR_SECRET_ID 未配置');
+  if (!config.tencent.secretKey) issues.push('TENCENT_ASR_SECRET_KEY 未配置');
+  return issues;
 }

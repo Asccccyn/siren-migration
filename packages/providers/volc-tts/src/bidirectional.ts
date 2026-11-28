@@ -356,14 +356,18 @@ export class VolcBidirectionalTtsProvider implements StreamTtsProvider {
       });
       connection.send(EVENT.FINISH_SESSION, sessionId, {});
 
+      // 一块前瞻：只有确认后面没有音频时，才给最后一块打上完成状态（SessionFinished=模型自然结束）
+      let pendingChunk: Buffer | null = null;
       while (true) {
         if (signal?.aborted) throw new ProviderError('tts_failed', 'volc-tts', 'tts aborted');
         const chunk = await withTimeout(channel.nextAudio(), this.config.sessionTimeoutMs, 'tts audio timeout');
         if (!chunk) break;
-        yield { audio: chunk, sampleRate };
+        if (pendingChunk) yield { audio: pendingChunk, sampleRate };
+        pendingChunk = chunk;
       }
       const failure = channel.error;
       if (failure) throw failure;
+      if (pendingChunk) yield { audio: pendingChunk, sampleRate, finish: { completeness: 'complete' } };
       completed = true;
     } finally {
       signal?.removeEventListener('abort', onAbort);

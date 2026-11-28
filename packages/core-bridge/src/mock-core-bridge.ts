@@ -2,7 +2,7 @@
  * MockCoreBridge：仅供开发与测试。
  * 生产环境默认禁止启用（config 层有守卫，规范第 47 节第 21 条）。
  */
-import type { CoreBridge, CoreDelta, CoreTurnInput } from './types.ts';
+import type { CoreAdmission, CoreBridge, CoreDelta, CoreTurnInput } from './types.ts';
 
 export interface MockCoreBridgeOptions {
   reply?: string;
@@ -23,6 +23,12 @@ export class MockCoreBridge implements CoreBridge {
   private readonly intervalMs: number;
   private readonly charsPerDelta: number;
   private replyIndex = 0;
+  /** 测试可观察：每次 streamReply 收到的输入（交棒上下文/触发类型） */
+  readonly inputs: CoreTurnInput[] = [];
+  /** 测试可注入：按输入选择回复（返回 undefined 用默认回复） */
+  replyFor: ((input: CoreTurnInput) => string | undefined) | null = null;
+  /** 测试可观察：被 cancel 的 turnId */
+  readonly cancelled: string[] = [];
 
   constructor(options: MockCoreBridgeOptions = {}) {
     this.reply = options.reply ?? DEFAULT_REPLIES[0];
@@ -30,16 +36,21 @@ export class MockCoreBridge implements CoreBridge {
     this.charsPerDelta = options.charsPerDelta ?? 2;
   }
 
-  async *streamReply(_input: CoreTurnInput): AsyncGenerator<CoreDelta> {
-    const text = this.pickReply();
+  async *streamReply(
+    input: CoreTurnInput,
+    onAdmission?: (admission: CoreAdmission) => void
+  ): AsyncGenerator<CoreDelta> {
+    this.inputs.push(input);
+    onAdmission?.({ estTurnId: `turn_mock_${input.turnId}`, replayed: false });
+    const text = this.replyFor?.(input) ?? this.pickReply();
     for (let i = 0; i < text.length; i += this.charsPerDelta) {
       yield { text: text.slice(i, i + this.charsPerDelta) };
       await sleep(this.intervalMs);
     }
   }
 
-  async cancel(_turnId: string): Promise<void> {
-    // Mock 没有需要取消的外部资源
+  async cancel(turnId: string): Promise<void> {
+    this.cancelled.push(turnId);
   }
 
   private pickReply(): string {

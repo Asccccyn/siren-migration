@@ -1,16 +1,19 @@
 /** POST /v1/calls（规范第 14/36 节）：创建实时通话 + 短生命周期 token（上下文在此冻结） */
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { CallCenter } from '@siren/voice-core';
+import { sanitizeHotwords } from '@siren/voice-core';
+import type { CallCenter as CallCenterType } from '@siren/voice-core';
 
 const createCallBodySchema = z.object({
   /** 必填：CallSession 必须绑定网页当前使用的同一个 conversation（P0-4.5） */
   conversation_id: z.string().min(1).max(128),
-  voice_profile: z.string().min(1).max(64).optional()
+  voice_profile: z.string().min(1).max(64).optional(),
+  /** 可选：识别热词（来自宿主既有的个人词源；只是识别提示，建呼时冻结） */
+  hotwords: z.array(z.string().min(1).max(64)).max(32).optional()
 });
 
 export interface CallSessionRoutesDeps {
-  callCenter: CallCenter;
+  callCenter: CallCenterType;
 }
 
 export function registerCallSessionRoutes(app: FastifyInstance, deps: CallSessionRoutesDeps): void {
@@ -34,6 +37,18 @@ export function registerCallSessionRoutes(app: FastifyInstance, deps: CallSessio
     const out = deps.callCenter.describeCall(callId);
     if (!out || out.db_status === 'unknown') { await reply.code(404).send({ error: 'call_not_found' }); return; }
     await reply.code(200).send(out);
+  });
+
+  /** 用户挂断（硬终结）：est 在收到她的挂断后调用。立即收口该通电话及在途任务，幂等；
+   *  不等任何播放。与下面的 hangup-request（模型主动结束，drain→linger）是两种语义。 */
+  app.post('/v1/calls/:callId/hangup', async (request, reply) => {
+    const { callId } = request.params as { callId: string };
+    const outcome = deps.callCenter.hangup(callId, 'user_hangup');
+    if (outcome === 'not_found') {
+      await reply.code(404).send({ error: 'call_not_found' });
+      return;
+    }
+    await reply.code(200).send({ call_id: callId, state: 'ended', reason: 'user_hangup' });
   });
 
   /** A11（2026-10-24）：模型提出挂断——est call_control(end) 服务间调用；立即回执
@@ -69,7 +84,8 @@ export function registerCallSessionRoutes(app: FastifyInstance, deps: CallSessio
     try {
       result = await deps.callCenter.createCall({
         conversationId: parsed.data.conversation_id,
-        voiceProfileId: parsed.data.voice_profile
+        voiceProfileId: parsed.data.voice_profile,
+        hotwords: sanitizeHotwords(parsed.data.hotwords)
       });
     } catch (error) {
       if ((error as Error).message === 'call_capacity_reached') {

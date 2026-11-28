@@ -32,7 +32,7 @@ async function withSession(
   let partials = 0, errors = 0;
   const started = Date.now();
   const session = context.open(provider, {
-    onPartial: () => { partials++; },
+    onResult: () => { partials++; },
     onError: () => { errors++; context.failed = true; }
   });
   try {

@@ -113,7 +113,7 @@ describe('F02：WebSocket 消息运行时校验', () => {
     }
   });
 
-  it('合法 JSON 帧不受影响（ready/start/ping 仍正常）', async () => {
+  it('合法 JSON 帧不受影响（ready/capture/ping 仍正常）', async () => {
     const siren = await buildTestApp();
     const port = await listen(siren);
     try {
@@ -130,7 +130,8 @@ describe('F02：WebSocket 消息运行时校验', () => {
         socket.once('open', resolve);
         socket.once('error', reject);
       });
-      socket.send(JSON.stringify({ t: 'ready', protocol: 2, capabilities: { playback_drain: true } }));
+      socket.send(JSON.stringify({ t: 'ready', protocol: 3, capabilities: { continuous_capture: true, playback_cursor: true } }));
+      socket.send(JSON.stringify({ t: 'capture', event: 'started', capture_id: 'cap-f02' }));
       socket.send(JSON.stringify({ t: 'ping' }));
       await waitFor(() => frames.some((m) => m.t === 'pong'));
       expect(frames.some((m) => m.t === 'ready')).toBe(true);

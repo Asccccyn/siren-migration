@@ -1,74 +1,67 @@
-// Phase 0.5 最小跨仓合同回归（F-03，2026-10-25；复审 2026-10-26 收紧）：
-// **手写** est CallClient 帧序列（与 estómago tests/unit/phase05-call-client.test.ts
-// 驱动真实客户端得到的帧序列一致）喂给真实 Siren CallSession——证明这些帧能被
-// 真实服务端接受；est 客户端自身逻辑由其仓内测试驱动真实 CallClient 验证。
-// 时序收紧：interrupt 必须发生在**第二轮** speaking（speaking 帧计数 ≥2），
-// 不允许第一轮 speaking 提前满足等待。
-// 服务端合同源：packages/contracts/src/websocket.ts（v2）。
+// Phase 0.5 最小跨仓合同回归（协议 v3，2026-11-27 重写）：手写 est CallClient 的帧序列
+// （与 estómago tests/unit/phase05-call-client.test.ts 驱动真实客户端得到的帧序列一致）
+// 喂给真实 Siren CallSession——证明这些帧能被真实服务端接受并完成一轮。
+// 时序：ready(3) → capture → media_ready → input_start → 持续上行 → voice(有声/无声) →
+// （服务端判定交棒）→ playback_progress / playback_drained → hangup。
+// 客户端不再发 end / interrupt / abort：这些帧在 v3 一律被拒绝。
 import { afterEach, describe, expect, it } from 'vitest';
-import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
-import { MockCoreBridge } from '@siren/core-bridge';
-import type { CallTurnsRepository } from '@siren/storage';
-import { CallSession, CascadeRealtimeProvider, FillerManager } from '@siren/voice-core';
-import { TEST_PROFILE, silentLogger, testConfig, waitFor } from './helpers.ts';
+import { WS_PROTOCOL_VERSION, parseClientWsMessage } from '@siren/contracts';
+import { MockAsrProvider } from '@siren/provider-mock';
+import { audioFrames, destroyRigSessions, framesOf, setup, until } from './v3-helpers.ts';
 
-const sessions: CallSession[] = [];
-afterEach(() => { for (const session of sessions.splice(0)) session.destroy('test-cleanup'); });
+afterEach(() => destroyRigSessions());
 
-function harness() {
-  const frames: Array<Record<string, unknown>> = [];
-  const audio: Buffer[] = [];
-  const session = new CallSession({
-    config: testConfig({ PLAYBACK_DRAIN_TIMEOUT_MS: '100' }), logger: silentLogger,
-    callId: 'phase05-contract', conversationId: 'primary', profile: TEST_PROFILE,
-    voice: new CascadeRealtimeProvider({ name: 'controlled', asr: new MockAsrProvider({ final: '第一轮的话', finalDelayMs: 1 }), tts: new MockTtsProvider() }),
-    core: new MockCoreBridge({ reply: '他回复。', intervalMs: 1 }),
-    fillers: new FillerManager('/unused-fillers', false, silentLogger),
-    turnsRepo: { insert: () => undefined } as unknown as CallTurnsRepository,
-    send: (data, binary) => { if (binary) audio.push(binary); else frames.push(JSON.parse(data)); },
-    bufferedAmount: () => 0, close: () => undefined
+describe('est 正式客户端帧序列 × 真实 CallSession（跨仓合同，协议 v3）', () => {
+  it('旧版客户端的控制帧全部被拒绝：end / interrupt / abort / start', () => {
+    expect(parseClientWsMessage({ t: 'end', input_id: 'in_a' })).toBeNull();
+    expect(parseClientWsMessage({ t: 'interrupt', target_input_id: 'in_a', new_input_id: 'in_b' })).toBeNull();
+    expect(parseClientWsMessage({ t: 'abort', input_id: 'in_a' })).toBeNull();
+    expect(parseClientWsMessage({ t: 'start', input_id: 'in_a' })).toBeNull();
+    // v3 帧的身份与范围校验：缺字段 / 负位置 / 非法回执一律 null
+    expect(parseClientWsMessage({ t: 'input_start', input_id: 'in_a' })).toBeNull();
+    expect(parseClientWsMessage({ t: 'voice', input_id: null, voiced: true, pos: -1 })).toBeNull();
+    expect(parseClientWsMessage({ t: 'playback_drained', response_id: 'r', segment_id: 's', attempt_id: 'a', played_samples: Number.NaN })).toBeNull();
+    expect(parseClientWsMessage({ t: 'capture', event: 'gap', capture_id: 'c', from_pos: 0, to_pos: 160 })).not.toBeNull();
   });
-  sessions.push(session);
-  return { session, frames };
-}
 
-describe('est 正式客户端帧序列 × 真实 CallSession（跨仓合同）', () => {
-  it('多轮 start/end 与 speaking 期 interrupt 都被真实服务端接受', async () => {
-    const h = harness();
-    // est CallClient connect() 上报：protocol 2 + playback_drain + voice_interrupt
-    h.session.handleMessage({ t: 'ready', protocol: 2, capabilities: { playback_drain: true, voice_interrupt: true } });
-    const readyReply = h.frames.find((f) => f.t === 'ready') as { capabilities?: { voice_interrupt?: boolean } } | undefined;
-    expect(readyReply?.capabilities?.voice_interrupt).toBe(true); // 协商成立
+  it('完整一轮：交棒由服务端判定，片段级播放回执，用户挂断硬终结', async () => {
+    const rig = setup({ asr: new MockAsrProvider({ final: '第一轮的话', finalDelayMs: 1 }) });
+    const { client, h, posted } = rig;
+    await client.connect();
+    // 接通事实先入队即返回：宿主拿到开场机会
+    await until(() => framesOf(h, 'output_end').length >= 1, 4000, 'opening settled');
+    expect(posted[0]!.type).toBe('connected');
 
-    // 第一轮：开麦即 start(A)（est 客户端保话头 prebuffer 的行为）→ PCM → end
-    h.session.handleMessage({ t: 'start', input_id: 'in_A' });
-    expect(h.frames).toContainEqual({ t: 'input_started', input_id: 'in_A' });
-    h.session.handleBinary(Buffer.alloc(640));
-    h.session.handleMessage({ t: 'end', input_id: 'in_A' });
-    // 等"第一轮完成后"的 listening（ASR final→回复→drain→回 listening；start(A) 也会
-    // 发一条 listening，不能作为轮完成信号）
-    await waitFor(() => h.frames.some((f) => f.t === 'asr') && h.frames.filter((f) => f.t === 'state' && f.state === 'listening').length >= 2);
+    client.startInput('in_a');
+    expect(framesOf(h, 'input_opened').some((frame) => frame.input_id === 'in_a')).toBe(true);
+    await client.speak();
+    await client.feed(1300);
+    await until(() => framesOf(h, 'input_committed').some((frame) => frame.input_id === 'in_a'), 4000, 'committed');
 
-    // 第二轮：干净轮界 start(B)——真实服务端必须接受新输入代际（est 修复点）
-    h.session.handleMessage({ t: 'start', input_id: 'in_B' });
-    expect(h.frames).toContainEqual({ t: 'input_started', input_id: 'in_B' });
-    h.session.handleBinary(Buffer.alloc(640));
-    h.session.handleMessage({ t: 'end', input_id: 'in_B' });
-    // 复审收紧：等**第二轮** speaking（帧计数 ≥2）——第一轮 speaking 不算
-    await waitFor(() => h.frames.filter((f) => f.t === 'state' && f.state === 'speaking').length >= 2);
-    expect(h.session.state).toBe('speaking');
+    // 下行：pcm 头 + 二进制；逐片段播放进度与真正播完的回执
+    await until(() => framesOf(h, 'segment_end').length >= 1, 4000, 'audio arriving');
+    const id = String(framesOf(h, 'input_committed')[0]!.turn_id);
+    const frames = audioFrames(h).filter((frame) => frame.response_id === id);
+    expect(frames.length).toBeGreaterThan(0);
+    await until(() => framesOf(h, 'reply').some((frame) => frame.response_id === id), 4000, 'model done');
+    await client.settleResponse(id);
+    await until(() => framesOf(h, 'output_end').some((frame) => frame.response_id === id && frame.state === 'completed'), 4000, 'output_end');
+    // 客户端用片段级进度回执（游标单调）；服务端只保存投影
+    const first = framesOf(h, 'segment_end').find((frame) => frame.response_id === id)!;
+    client.progress(id, String(first.segment_id), 'att_unknown', 10, 0); // 未知尝试：忽略，不影响已收口的事实
+    expect(client.turnRows().find((row) => row.id === id)!.outcome).toBe('completed');
 
-    // 他正在说（speaking）时她开口：est 客户端发 interrupt(B→C)——真实服务端换代
-    h.session.handleMessage({ t: 'interrupt', target_input_id: 'in_B', new_input_id: 'in_C' });
-    expect(h.frames).toContainEqual({ t: 'input_started', input_id: 'in_C' });
-    expect(h.session.state).toBe('listening');
-    // 新代际接收音频；静音断句 end 正常收口（第三轮完成后回 listening）
-    h.session.handleBinary(Buffer.alloc(640));
-    h.session.handleMessage({ t: 'end', input_id: 'in_C' });
-    await waitFor(() => h.frames.filter((f) => f.t === 'state' && f.state === 'listening').length >= 4);
+    // 用户挂断：硬终结，通话事件只发一次
+    h.session.handleMessage({ t: 'hangup' });
+    await h.session.settled();
+    await until(() => posted.filter((event) => event.type === 'ended').length === 1, 2000, 'ended event');
+    expect(posted.filter((event) => event.type === 'ended')[0]).toMatchObject({ reason: 'user_hangup', initiator: 'user' });
+    expect(h.session.state).toBe('ended');
+  });
 
-    // 挂断（est hangup 发 abort 后关 WS）：destroy 收口、turn 落库由既有测试覆盖
-    h.session.destroy('hangup');
-    expect(h.session.destroyed).toBe(true);
+  it('未声明持续采集能力 / 协议版本不符的客户端：明确拒绝', () => {
+    const { h } = setup({ withEvents: false });
+    h.session.handleMessage({ t: 'ready', protocol: WS_PROTOCOL_VERSION + 1, capabilities: { continuous_capture: true, playback_cursor: true } });
+    expect(h.texts().some((frame) => frame.t === 'error' && frame.code === 'unsupported_protocol')).toBe(true);
   });
 });

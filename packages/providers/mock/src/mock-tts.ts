@@ -18,6 +18,12 @@ export interface MockTtsFaults {
   failBatch?: boolean;
   /** 流式产出多少个 chunk 后再失败（0 = 立刻） */
   failStreamAfterChunks?: number;
+  /** 模拟预算终止：流正常结束但标记 truncated */
+  truncated?: boolean;
+  /** 合成耗时（ms；模拟推理延迟） */
+  delayMs?: number;
+  /** 首个 chunk 之前的延迟（ms；模拟首音延迟） */
+  firstChunkDelayMs?: number;
 }
 
 /** 按文本长度生成低幅正弦“语音”PCM（约 60ms/字） */
@@ -46,15 +52,14 @@ export class MockTtsProvider implements BatchTtsProvider, StreamTtsProvider {
     const sampleRate = request.sampleRate ?? REALTIME_OUTPUT_SAMPLE_RATE;
     const text = request.ttsScript ?? request.text;
     this.synthesizedTexts.push(text);
+    if (this.faults.delayMs) await sleep(this.faults.delayMs);
+    const completeness = this.faults.truncated ? 'truncated' : 'complete';
     const pcm = generateMockPcm(text, sampleRate);
     if (request.format === 'pcm') {
-      return { audio: pcm, format: 'pcm', sampleRate, durationMs: pcmDurationMs(pcm.length, sampleRate) };
-    }
-    if (request.format === 'wav') {
-      return { audio: buildWav(pcm, sampleRate), format: 'wav', sampleRate, durationMs: pcmDurationMs(pcm.length, sampleRate) };
+      return { audio: pcm, format: 'pcm', sampleRate, durationMs: pcmDurationMs(pcm.length, sampleRate), completeness };
     }
     // Mock 无 MP3 编码器：以 WAV 容器承载 PCM，content-type 如实标注
-    return { audio: buildWav(pcm, sampleRate), format: 'wav', sampleRate, durationMs: pcmDurationMs(pcm.length, sampleRate) };
+    return { audio: buildWav(pcm, sampleRate), format: 'wav', sampleRate, durationMs: pcmDurationMs(pcm.length, sampleRate), completeness };
   }
 
   async *synthesizeStream(request: TtsRequest, signal?: AbortSignal): AsyncGenerator<PcmChunk> {
@@ -65,6 +70,7 @@ export class MockTtsProvider implements BatchTtsProvider, StreamTtsProvider {
     const pcm = generateMockPcm(text, sampleRate);
     const frames = chunkPcm16(pcm, samplesForDuration(sampleRate, 20));
     let sent = 0;
+    if (this.faults.firstChunkDelayMs) await sleep(this.faults.firstChunkDelayMs);
     for (const frame of frames) {
       if (signal?.aborted) {
         // 模拟真 streaming provider 的取消：立即停止产出
@@ -74,7 +80,19 @@ export class MockTtsProvider implements BatchTtsProvider, StreamTtsProvider {
         throw new ProviderError('tts_failed', 'mock-tts', 'mock stream tts failure');
       }
       sent++;
-      yield { audio: frame, sampleRate };
+      yield {
+        audio: frame,
+        sampleRate,
+        ...(sent === frames.length && !this.faults.truncated
+          ? { finish: { completeness: 'complete' as const } }
+          : sent === frames.length
+            ? { finish: { completeness: 'truncated' as const, reason: 'mock_frame_limit' } }
+            : {})
+      };
     }
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

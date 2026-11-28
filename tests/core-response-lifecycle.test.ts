@@ -45,10 +45,33 @@ describe('Core HTTP response ownership', () => {
     }
   });
 
-  it('forwards interruption context with explicitly client-reported playback, not heard text', async () => {
+  it('上桥的是片段粒度的播放事实（已生成 vs 实际听到），不是"已听文本"；程序触发话轮带 trigger', async () => {
+    const response = openBody([{ type: 'admitted', est_turn_id: 'turn_est_1', replayed: false }, { type: 'done' }]);
+    const bridge = new HttpCoreBridge({ baseUrl: 'https://never-called.invalid' });
+    const admissions: unknown[] = [];
+    for await (const delta of bridge.streamReply({
+      ...input,
+      playbackReport: [{
+        responseId: 'old-turn', segmentsTotal: 3, segmentsDrained: 1,
+        partial: { sequence: 2, playedSamples: 2400, totalSamples: 4800 }, unplayedFrom: 3, discarded: false
+      }]
+    }, (admission) => admissions.push(admission))) void delta;
+    expect(response.posted()?.playback_report).toEqual([{
+      response_id: 'old-turn', segments_total: 3, segments_drained: 1,
+      partial: { sequence: 2, played_samples: 2400, total_samples: 4800 }, unplayed_from: 3, discarded: false
+    }]);
+    expect(response.posted()).not.toHaveProperty('interrupted_turn');
+    expect(admissions).toEqual([{ estTurnId: 'turn_est_1', replayed: false }]);
+  });
+
+  it('程序触发的通话话轮：没有用户发言，trigger 随请求上桥，宿主自己决定说不说', async () => {
     const response = openBody([{ type: 'done' }]);
     const bridge = new HttpCoreBridge({ baseUrl: 'https://never-called.invalid' });
-    for await (const delta of bridge.streamReply({ ...input, interruptedTurn: { turnId: 'old-turn', inputId: 'old-input', outputStreamId: 'old-stream', playback: { basis: 'client_reported', playedMs: 35 } } })) void delta;
-    expect(response.posted()?.interrupted_turn).toEqual({ turn_id: 'old-turn', input_id: 'old-input', output_stream_id: 'old-stream', playback: { basis: 'client_reported', played_ms: 35 } });
+    for await (const delta of bridge.streamReply({
+      ...input, text: '', trigger: { kind: 'proactive_opportunity', eventId: 'cevt_1', opportunityId: 'opp_1' }
+    })) void delta;
+    const posted = response.posted() as Record<string, unknown>;
+    expect(posted.text).toBe('');
+    expect(posted.trigger).toEqual({ kind: 'proactive_opportunity', event_id: 'cevt_1', opportunity_id: 'opp_1' });
   });
 });

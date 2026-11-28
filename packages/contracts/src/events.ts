@@ -45,4 +45,15 @@ export type SirenEventName =
   | 'ws_client_closed'
   | 'ws_backpressure_overflow'
   | 'object_store_put'
-  | 'object_store_get';
+  | 'object_store_get'
+  // 语音升级（2026-11-27）
+  | 'call_event_emitted'
+  | 'call_event_delivery_failed'
+  | 'input_endpoint_decision'
+  | 'input_endpoint_degraded'
+  | 'output_discarded'
+  | 'output_backpressure'
+  | 'tts_slot_wait_timeout'
+  | 'proactive_opportunity'
+  | 'environment_observation'
+  | 'environment_coverage_gap';

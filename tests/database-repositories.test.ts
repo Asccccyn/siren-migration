@@ -84,7 +84,7 @@ describe('SQLite 仓储', () => {
     // （C11 起含 002 可重入补列迁移，版本数 = 已应用迁移条数）
     const { migrate } = await import('@siren/storage');
     migrate(db);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM _migrations').get()).toEqual({ n: 6 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM _migrations').get()).toEqual({ n: 7 }); // 001–007
   });
 
   it('C11 迁移：旧库（001 后无新列）补列可重入，新列缺省 NULL', async () => {
