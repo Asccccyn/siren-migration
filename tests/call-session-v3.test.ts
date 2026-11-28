@@ -38,6 +38,7 @@ describe('协议 v3 握手与媒体就绪', () => {
     expect(ready.vad).toEqual({ confirm_ms: 200, short_burst_ms: 80, unvoiced_after_ms: 300 });
     expect(ready.capabilities).toEqual({ server_handoff: true, segment_playback: true });
     expect(ready.handoff_degraded).toBe(true); // 没有语义判定组件：界面必须如实显示
+    expect(ready.playback_no_progress_ms).toBeGreaterThan(0); // 播放无进展看门狗由服务端统一下发，前端不自带常量
     expect(ready.vad).not.toHaveProperty('end_silence_ms');
   });
 

@@ -367,7 +367,8 @@ export class CallSession {
         short_burst_ms: vad.shortBurstMs,
         unvoiced_after_ms: vad.unvoicedAfterMs
       },
-      handoff_degraded: this.deps.handoff.degraded
+      handoff_degraded: this.deps.handoff.degraded,
+      playback_no_progress_ms: this.deps.config.realtime.playbackNoProgressMs
     });
     this.downlink.sendJson({ t: 'state', state: this.state });
   }

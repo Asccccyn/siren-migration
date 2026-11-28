@@ -186,6 +186,8 @@ export type ServerWsMessage =
       vad: WsVadParams;
       /** true=没有接入语义判定组件，交棒按耐心退化规则工作（界面必须如实显示） */
       handoff_degraded: boolean;
+      /** 播放无进展看门狗（ms，仅客户端使用：出声中这么久游标不推进即如实上报输出受阻；暂停期间冻结） */
+      playback_no_progress_ms: number;
     }
   | { t: 'state'; state: CallLifecycle }
   | { t: 'input_opened'; input_id: string }
