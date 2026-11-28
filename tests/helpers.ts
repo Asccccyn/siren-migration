@@ -98,6 +98,7 @@ export function buildTestVoice(options: {
     logger: silentLogger,
     asr,
     asyncTts: tts,
+    ttsScheduler: unlimitedScheduler(),
     core,
     store,
     assetsRepo,

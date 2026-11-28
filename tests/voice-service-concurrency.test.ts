@@ -9,7 +9,7 @@ import { MemoryObjectStore, VoiceAssetsRepository, openDatabase } from '@siren/s
 import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
 import { MockCoreBridge } from '@siren/core-bridge';
 import { VoiceService } from '@siren/voice-core';
-import { buildTestVoice, silentLogger, testConfig, testProfiles } from './helpers.ts';
+import { buildTestVoice, silentLogger, testConfig, testProfiles, unlimitedScheduler } from './helpers.ts';
 
 /** 记录 put/delete 的内存存储（测试并发清理行为） */
 class RecordingStore extends MemoryObjectStore {
@@ -45,6 +45,7 @@ async function buildVoiceWithSharedStore(): Promise<{
     logger: silentLogger,
     asr: new MockAsrProvider(),
     asyncTts: new MockTtsProvider(),
+    ttsScheduler: unlimitedScheduler(),
     core: new MockCoreBridge(),
     store,
     assetsRepo,

@@ -371,6 +371,11 @@ export function audioFrames(h: SessionHarness): AudioFrame[] {
   return out;
 }
 
+/** 某条回复下行的音频帧（按 response_id 筛选） */
+export function pcmOf(h: SessionHarness, responseId: string): AudioFrame[] {
+  return audioFrames(h).filter((frame) => frame.response_id === responseId);
+}
+
 /** 用户回复（非开场机会话轮）的 response id，按首次出现顺序 */
 export function replyIds(h: SessionHarness): string[] {
   const ids: string[] = [];

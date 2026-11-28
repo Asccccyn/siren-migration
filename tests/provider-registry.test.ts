@@ -9,7 +9,7 @@ import {
   assertTtsProfileCompatible,
   VoiceService
 } from '@siren/voice-core';
-import { buildTestVoice, silentLogger, testConfig, testProfiles, TEST_PROFILE } from './helpers.ts';
+import { buildTestVoice, silentLogger, testConfig, testProfiles, TEST_PROFILE, unlimitedScheduler } from './helpers.ts';
 
 describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   it('开发环境缺少火山凭据时回退 Mock 并给出警告', () => {
@@ -161,7 +161,7 @@ describe('Provider/配置近邻回归', () => {
   it('ASR/实时选择volc也不能使异步ElevenLabs接受volc音色；合成前拒绝', async () => {
     const base = buildTestVoice();
     const voice = new VoiceService({ config: testConfig(), logger: silentLogger, asr: base.asr,
-      asyncTts: base.tts, core: base.core, store: base.store, assetsRepo: base.assetsRepo,
+      asyncTts: base.tts, ttsScheduler: unlimitedScheduler(), core: base.core, store: base.store, assetsRepo: base.assetsRepo,
       sessionsRepo: base.sessionsRepo, turnsRepo: base.turnsRepo, profiles: testProfiles(),
       asrName: 'volc', asyncTtsName: 'elevenlabs' });
     try {

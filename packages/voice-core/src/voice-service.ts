@@ -11,6 +11,7 @@ import type {
   SirenEmotion,
   TranscriptResult,
   TtsAudioResult,
+  TtsRequest,
   VoiceAssetRecord,
   VoiceAssetWithUrl,
   VoiceProfile
@@ -28,6 +29,7 @@ import type { SirenConfig } from './config.ts';
 import { parseEmotion, resolveStyle } from './emotion.ts';
 import type { VoiceProfileRegistry } from './voice-profile.ts';
 import { assertTtsProfileCompatible } from './voice-profile.ts';
+import type { TtsScheduler } from './tts-scheduler.ts';
 import { buildAssetMeta, buildObjectKey, contentTypeFor, metaObjectKey, normalizeContainer } from './asset-keys.ts';
 
 export interface VoiceServiceDeps {
@@ -41,6 +43,11 @@ export interface VoiceServiceDeps {
   sessionsRepo: CallSessionsRepository;
   turnsRepo: CallTurnsRepository;
   profiles: VoiceProfileRegistry;
+  /**
+   * TTS 统一调度：语音条经它进入推理槽，与通话片段、试音、声音设计共用同一份容量
+   * （本地 provider 一个全局槽；云端 provider 无限并发时直接透传）。
+   */
+  ttsScheduler: TtsScheduler;
   /** 元数据用：实际生效的 provider 名 */
   asrName?: string;
   asyncTtsName?: string;
@@ -106,7 +113,7 @@ export class VoiceService {
     assertTtsProfileCompatible(profile, this.deps.asyncTtsName);
     const emotion = parseEmotion(params.emotion) ?? profile.defaultEmotion;
     const style = resolveStyle(profile, { emotion, speed: params.speed });
-    const result = await this.deps.asyncTts.synthesize({
+    const result = await this.synthesizeSpeech({
       text: params.text,
       ttsScript: params.ttsScript,
       profile,
@@ -219,7 +226,7 @@ export class VoiceService {
     const emotion = params.emotion ?? profile.defaultEmotion;
     const style = resolveStyle(profile, { emotion, speed: params.speed });
     const format: AudioFormat = params.format ?? 'mp3';
-    const synthesized = await this.deps.asyncTts.synthesize({
+    const synthesized = await this.synthesizeSpeech({
       text: params.text,
       ttsScript: params.ttsScript,
       profile,
@@ -396,6 +403,14 @@ export class VoiceService {
   }
 
   // -------------------------------------------------------------------------
+
+  /**
+   * 语音条的整段合成：经统一调度进入推理槽，与通话片段共用同一份容量（来源 voice_message——
+   * 通话中待合成片段优先，已启动的语音条照常完成）。排队/推理超时与取消按调度器的如实结果上抛。
+   */
+  private synthesizeSpeech(request: TtsRequest, signal?: AbortSignal): Promise<TtsAudioResult> {
+    return this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) => this.deps.asyncTts.synthesize(request, runSignal));
+  }
 
   protected resolveProfile(voiceProfileId?: string): VoiceProfile {
     const fallback = this.deps.profiles.defaultProfileId() ?? 'main';

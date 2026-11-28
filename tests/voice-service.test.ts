@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MockAsrProvider } from '@siren/provider-mock';
-import { buildTestVoice, silentLogger, testConfig, testProfiles } from './helpers.ts';
+import { buildTestVoice, silentLogger, testConfig, testProfiles, unlimitedScheduler } from './helpers.ts';
 
 describe('VoiceService（MCP 与 REST 共用的唯一入口）', () => {
   it('speak：合成 -> 存对象 -> 落库 -> 返回签名 URL', async () => {
@@ -95,6 +95,7 @@ describe('VoiceService（MCP 与 REST 共用的唯一入口）', () => {
           throw new Error('tts down');
         }
       },
+      ttsScheduler: unlimitedScheduler(),
       core: bundle.core,
       store: bundle.store,
       assetsRepo: bundle.assetsRepo,
