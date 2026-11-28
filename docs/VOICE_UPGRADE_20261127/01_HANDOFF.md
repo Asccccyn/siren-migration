@@ -159,4 +159,6 @@ provider：`packages/providers/local-tts/`（含服务补丁 `server/0001-piece-
 
 ## 9. 提交记录
 
-（提交后补：Siren 提交号写在 README 基线行里；estómago / oído 无本轮提交。）
+- Siren：`ce024d0` feat(voice) 协议 v3 服务端（WIP，130 个文件）；其后的 docs 提交记录本基线（README 首行）。
+- estómago / oído：本轮无提交、无改动。
+- 均未 push。

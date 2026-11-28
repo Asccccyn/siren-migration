@@ -1,5 +1,7 @@
 # Siren v1.1.1（1012 根因返修 + 可语音打断实现）
 
+- 2026-11-27（**本地验证，未部署，WIP——配套完成前不得单独切生产**，代码 `ce024d0`，版本 1.2.0）：语音升级 Siren 侧，WS 协议升 v3（v2 客户端以 4008 拒绝）。持续采集 + 起声前音频按位置补发；唯一交棒控制器（耐心退化规则，`handoff_degraded` 如实下发）；输出计划（回复→片段/attempt，模型流读取与播放解耦，PCM 水位准入，片段级失败与重试，明确舍弃）；统一 TTS 调度（本地 provider 单推理槽）；通话事件至少一次投递宿主、主动发言门禁、用户挂断硬终结 `POST /v1/calls/:id/hangup`；新增 `local` / `tencent` provider 与迁移 007；退役自带实时通话演示页。**estómago 前端仍是 v2 客户端、宿主侧 call-events 未实现，现在部署会让通话全部被拒。** 验证：tsc 0 错误、vitest 371 通过 / 2 跳过、`pnpm build` 通过；真实火山/腾讯/本地 TTS 与设备均未实测。数据库升级到 v7。读码完成表与交接单见 `docs/VOICE_UPGRADE_20261127/`。下文“当前客户端已实现直接开口打断”等段落描述的是线上 v2 行为，v3 下已改为“只暂停不取消”。
+
 - 2026-11-06（**已部署**，代码 `87ff1d7`，发布目录 `~/Projects/siren-releases/unified-20261107-87ff1d7`）：RV02 end 生命周期通知携带 had_session 正本事实（onDestroyed=true；terminateReservation 按持久 started_at）——est 侧按"从未连接预留≠真实通话"判定，未连接预留取消不再产生"真实通话已结束"模型事实。跨仓真实路由见证（E owner 建呼/DELETE→SirenAdapter→S Fastify/CallCenter/存储→E lifecycle）：started_at=null 时 call_end fact=0。配套 E `99e9828`（G4 批）。
 
 - 2026-10-27（**已部署并重启**，代码 `a258592`，发布目录 `~/Projects/siren-releases/voice-reply-finalization-20261027`）：音频清单增加 `audio_finalized`，由现有会话与按 call_id 关联的收尾任务推导；取消回收及音频保存完成前保持 false，无新增迁移。同批 est `36d14a8` 已上线；完整/部分/无音频收尾、生命周期回归、四个真实 HTTP/WS 隔离场景、类型检查和服务构建通过。沿用原生产命令、配置及 `~/Projects/siren/data`，health 200、库 v6。回退备份：`/Users/owner/Backups/pre-voice-reply-finalization-20261027-201518`；未调用真实 ASR/TTS 验收。
