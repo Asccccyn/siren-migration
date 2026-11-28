@@ -6,7 +6,9 @@
  * 不同的事实，这里分别记录，任何一个不替代其他几个。
  */
 import { randomUUID } from 'node:crypto';
+import { pcmDurationMs } from '@siren/audio';
 import type { CallSegmentPlayback, SegmentPlaybackState, TtsCompleteness } from '@siren/contracts';
+import { REALTIME_OUTPUT_SAMPLE_RATE } from '@siren/contracts';
 
 export type SegmentState = 'pending' | 'synthesizing' | 'sent' | 'failed' | 'cancelled';
 export type ResponseTermination = 'completed' | 'partial_failed' | 'discarded' | 'cancelled';
@@ -47,6 +49,11 @@ export interface OutputSegment {
 /** 播放是否已有客户端终态（sent=已下发、等待回执，不是终态） */
 export function isTerminalPlayback(state: SegmentPlaybackState): boolean {
   return state !== 'sent';
+}
+
+/** 片段已下发音频的时长（ms） */
+export function segmentAudioMs(segment: OutputSegment): number {
+  return pcmDurationMs(segment.sentSamples * 2, segment.sampleRate ?? REALTIME_OUTPUT_SAMPLE_RATE);
 }
 
 export class ResponsePlan {

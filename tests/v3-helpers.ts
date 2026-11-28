@@ -329,6 +329,11 @@ export class Client {
     return this.db.prepare('SELECT * FROM call_turns ORDER BY turn_index').all() as CallTurnRow[];
   }
 
+  /** 只取用户话轮：排除程序触发的开场/主动话轮（标识以 trigger- 开头，没有用户原话） */
+  userTurnRows(): CallTurnRow[] {
+    return this.turnRows().filter((row) => !row.id.startsWith('trigger-'));
+  }
+
   segmentRows(turnId: string): Array<{ turn_id: string; sequence: number; state: string; played_samples: number; total_samples: number | null }> {
     return this.db.prepare('SELECT * FROM call_segment_playback WHERE turn_id = ? ORDER BY sequence').all(turnId) as never;
   }

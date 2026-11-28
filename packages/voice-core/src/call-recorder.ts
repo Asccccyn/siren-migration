@@ -75,10 +75,12 @@ export class CallTurnRecorder {
     if (!this.turnsRepo || turn.written) return;
     const metrics = turn.metrics.toDbColumns();
     const noText = outcome === 'asr_failed' || outcome === 'asr_empty' || outcome === 'asr_timeout';
+    // 程序触发话轮（开场/主动发言，inputId 为空）没有用户原话：user_text 如实为 NULL，回复正文照常保存
+    const noUserText = noText || turn.inputId === null;
     try {
       this.turnsRepo.insert({
         id: turn.turnId, call_id: callId, turn_index: turn.index,
-        user_text: noText ? null : turn.userText,
+        user_text: noUserText ? null : turn.userText,
         assistant_text: noText ? null : turn.assistantText,
         started_at: turn.startedAt, ended_at: Date.now(), interrupted: outcome === 'interrupted' ? 1 : 0,
         asr_latency_ms: metrics.asr_latency_ms, llm_first_token_ms: metrics.llm_first_token_ms,

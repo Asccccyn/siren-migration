@@ -252,6 +252,26 @@ describe('有界缓冲：PCM 水位控制合成准入（A07）', () => {
     await until(() => framesOf(h, 'segment_end').filter((frame) => frame.response_id === id).length === 3, 4000, 'remaining segments');
     expect(tts.calls.map((call) => call.text)).toEqual(['第一句。', '第二句。', '第三句。']);
   });
+
+  it('客户端只回终态、从不发 progress：已收口的片段从未播水位里扣除，合成不会在累计越过高水位后永久停住', async () => {
+    const tts = new ScriptedTts();
+    // 每句 240ms：发满 3 句 = 720ms，越过 500ms 高水位
+    const { client, h } = setup({ tts, reply: '第一句。第二句。第三句。第四句。第五句。第六句。', config: { PCM_HIGH_WATER_MS: '500', PCM_LOW_WATER_MS: '100' } });
+    await client.connect();
+    const id = await say(client, 'in_1');
+    const sent = () => framesOf(h, 'segment_end').filter((frame) => frame.response_id === id);
+    await until(() => sent().length === 3, 4000, 'three segments sent');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(tts.calls).toHaveLength(3); // 第 4 句没有启动：估算未播水位 720ms ≥ 高水位
+    // 她一路听到底：只回 playback_drained，从不发 playback_progress
+    client.drain(id, `${id}:1`, String(sent()[0]!.attempt_id), Number(sent()[0]!.total_samples));
+    client.drain(id, `${id}:2`, String(sent()[1]!.attempt_id), Number(sent()[1]!.total_samples));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(tts.calls).toHaveLength(3); // 第 3 句还没播完（240ms > 100ms 低水位）：仍不放行
+    client.drain(id, `${id}:3`, String(sent()[2]!.attempt_id), Number(sent()[2]!.total_samples));
+    await until(() => sent().length === 6, 4000, 'remaining segments after terminal receipts only');
+    expect(tts.calls.map((call) => call.text)).toEqual(['第一句。', '第二句。', '第三句。', '第四句。', '第五句。', '第六句。']);
+  });
 });
 
 describe('真取消与挂断（A10、A11）', () => {
@@ -367,6 +387,18 @@ describe('真取消与挂断（A10、A11）', () => {
 });
 
 describe('通话内主动发言门禁（A13）', () => {
+  it('接通开场话轮同样落 call_turns：没有用户原话（user_text 为 NULL），宿主可按 turn_id 关联它的回复音频', async () => {
+    const { client, core, h } = setup({ reply: '一句。' });
+    await client.connect();
+    await until(() => framesOf(h, 'output_end').length >= 1, 4000, 'opening settled');
+    const opening = core.inputs.find((input) => input.trigger?.kind === 'call_opening')!;
+    await until(() => client.turnRows().some((row) => row.id === opening.turnId), 4000, 'opening turn recorded');
+    const row = client.turnRows().find((record) => record.id === opening.turnId)!;
+    expect(opening.turnId.startsWith('trigger-')).toBe(true);
+    expect(row.user_text).toBeNull();
+    expect(row.outcome).toBe('completed');
+  });
+
   it('接通开场占用初始机会；她在说话/旧音频未播完时没有机会；一轮结束后合格空闲才给一次，且不自聊循环', async () => {
     const { client, core, h } = setup({ reply: '一句。', config: { PROACTIVE_IDLE_MS: '150' } });
     await client.connect();

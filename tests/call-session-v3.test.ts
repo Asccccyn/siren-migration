@@ -228,7 +228,7 @@ describe('用户回合：提交边界与原声保护', () => {
     await until(() => framesOf(h, 'input_state').some((frame) => frame.state === 'cancelled'), 2000, 'cancelled');
     expect(core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
     expect(framesOf(h, 'input_committed')).toHaveLength(0);
-    const rows = client.turnRows();
+    const rows = client.userTurnRows();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.outcome).toBe('asr_empty');
     expect(rows[0]!.user_text).toBeNull();
@@ -242,7 +242,7 @@ describe('用户回合：提交边界与原声保护', () => {
     await client.feed(1500);
     await until(() => h.texts().some((frame) => frame.t === 'error' && frame.code === 'asr_failed'), 2000, 'asr error frame');
     expect(core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
-    expect(client.turnRows()[0]?.outcome).toBe('asr_failed');
+    expect(client.userTurnRows()[0]?.outcome).toBe('asr_failed');
   });
 
   it('ASR 建连失败：用回合自己保留的音频按同一边界重开一条（至多一次），仍然完成提交', async () => {
@@ -338,7 +338,7 @@ describe('用户回合：提交边界与原声保护', () => {
     client.voice(true);
     h.session.handleMessage({ t: 'hangup' });
     expect(h.frames.length).toBe(before);
-    const rows = client.turnRows();
+    const rows = client.userTurnRows();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ outcome: 'interrupted', interrupted: 1 });
     expect(rows[0]!.user_text).toBe('今天天气'); // 未提交的草稿留档，不冒充已提交原话

@@ -27,7 +27,7 @@ describe('Conversation 连续性', () => {
     expect(userTurns.map((input) => [input.conversationId, input.callId])).toEqual([
       ['conv-test', 'call-test-1'], ['conv-test', 'call-test-1']
     ]);
-    const rows = rig.client.turnRows();
+    const rows = rig.client.userTurnRows();
     expect(rows.map((row) => [row.call_id, row.outcome])).toEqual([['call-test-1', 'completed'], ['call-test-1', 'completed']]);
   });
 

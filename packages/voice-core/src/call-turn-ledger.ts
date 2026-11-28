@@ -75,14 +75,31 @@ export class CallTurnLedger {
 
   /**
    * 一条回复的输出终态已确定（正常收口、失败，或通话终结）：对应的已提交用户话轮在此落库。
-   * 返回本轮延迟指标——仅在该话轮本次落库时才有；程序触发话轮或此前已落库则为 null。
+   * 返回本轮延迟指标——仅在该话轮本次落库时才有；此前已落库则为 null。
    */
   settleResponse(plan: ResponsePlan): TurnLatencyMetrics | null {
     const record = this.committed.get(plan.responseId);
     this.committed.delete(plan.responseId);
+    if (!record) return null;
+    const firstWrite = !record.written;
+    this.settleTurn(plan, record);
+    if (!firstWrite) return null;
+    record.metrics.markEnd();
+    return record.metrics.compute();
+  }
+
+  /**
+   * 程序触发话轮（接通开场 / 主动发言机会）的输出终态：同样落 call_turns——
+   * 它没有用户原话，但回复音频照常留档，宿主要按同一个 turn_id 才能关联上。
+   */
+  settleTriggered(plan: ResponsePlan, record: TurnRecord): void {
+    this.settleTurn(plan, record);
+  }
+
+  private settleTurn(plan: ResponsePlan, record: TurnRecord): void {
     // 播放回执晚于话轮落库到达：逐片段事实继续演进（不重写话轮终态）
     this.recorder.updateSegmentPlayback(this.deps.callId, plan.playbackFacts());
-    if (!record || record.written) return null;
+    if (record.written) return;
     record.assistantText = plan.text;
     record.sentAudioMs = sumMs(plan, 'content', this.deps.outputSampleRate);
     record.fillerAudioMs = sumMs(plan, 'filler', this.deps.outputSampleRate);
@@ -94,8 +111,6 @@ export class CallTurnLedger {
       ? 'interrupted'
       : plan.truncated ? 'core_failed' : failedSegment ? 'tts_failed' : 'completed';
     this.write(record, outcome);
-    record.metrics.markEnd();
-    return record.metrics.compute();
   }
 
   /** 通话终结：还没等到回复输出终态的已提交话轮按 interrupted 留档（文字不丢） */

@@ -52,7 +52,7 @@ describe('JV-01 原声落盘期间的挂断与插话：进程不退出、已挂�
       expect(inputs).toHaveLength(0); // 旧轮不派模型
       expect(rig.client.frame('model_state').filter((frame) => frame.response_id && !String(frame.response_id).startsWith('trigger-'))).toHaveLength(0);
       expect(unhandled).not.toHaveBeenCalled();
-      const rows = rig.client.turnRows();
+      const rows = rig.client.userTurnRows();
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ outcome: 'interrupted', user_text: '这轮的话' });
     } finally {

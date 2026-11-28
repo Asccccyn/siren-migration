@@ -83,6 +83,19 @@ export class SegmentSynthesizer {
     this.sentSinceReportMs += durationMs;
   }
 
+  /**
+   * 一段已下发的音频离开了"未播"集合（播完、播放失败、被舍弃，或等不到回执记为 unknown）：
+   * 从未播水位里扣除。客户端只回终态、不常发 progress 时，水位也不会只增不减——
+   * 否则累计超过高水位后合成会永久停住。
+   */
+  noteConsumed(durationMs: number): void {
+    if (!(durationMs > 0)) return;
+    const fromReported = Math.min(this.reportedUnplayedMs, durationMs);
+    this.reportedUnplayedMs -= fromReported;
+    this.sentSinceReportMs = Math.max(0, this.sentSinceReportMs - (durationMs - fromReported));
+    this.notifyBudget();
+  }
+
   requestPump(): void {
     this.pump();
   }

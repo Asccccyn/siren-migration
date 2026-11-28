@@ -117,7 +117,7 @@ describe('输出引擎全链路：filler 帧不占正文首音（C11）', () => 
     await rig.client.settleResponse(id); // metrics 随话轮落库一并下发
     await until(() => framesOf(rig.h, 'metrics').some((frame) => frame.metrics), 8000, 'metrics');
     const metrics = framesOf(rig.h, 'metrics').at(-1)!.metrics as Record<string, unknown>;
-    return { metrics, rows: rig.client.turnRows() };
+    return { metrics, rows: rig.client.userTurnRows() };
   }
 
   it('filler 后正文：metrics 与 call_turns 两列都有值且 filler 首音 ≤ 正文首音', async () => {

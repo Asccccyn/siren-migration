@@ -1,35 +1,36 @@
 /**
  * CallSession（协议 v3）：实时通话的协议入口与各状态维度的协调者。
  *
- * 这里不再用 listening/speaking 一个枚举推导所有资源；职责分别落在：
+ * 这里不再用 listening/speaking 一个枚举推导所有资源；各状态维度各有自己的模块：
  * - CaptureGuard：采集保护（已采到的声音先保住）
- * - InputTurn + HandoffController：用户回合与唯一交棒判定
- * - OutputEngine：模型流读取、输出计划、合成调度、播放投影
- * - CallEventNotifier：通话事件（接通/结束/拒接/未接）到宿主
- * - ProactiveGate：通话内主动发言机会
+ * - MediaReadiness：采集实例登记、接通事实、就绪超时
+ * - InputTurn + HandoffController + InputCoordinator：用户回合与唯一交棒判定，从起声到派发
+ * - OutputEngine（含 SegmentSynthesizer / PlaybackReceipts / FillerGate）：
+ *   模型流读取、输出计划、合成调度、播放投影、等待音
+ * - CallTurnLedger：话轮落库与音频留档
+ * - ProactiveTurns：接通开场与通话内主动发言机会
+ * - SoftHangup：模型主动结束的意图、代次与 linger 计时
+ * - CallEventSource + CallEventNotifier：通话事件（接通/结束/拒接/未接）到宿主
  * - EnvironmentObserver：环境观察的来源窗口与生命周期
- * 本类只做：消息分发、维度间的协调、生命周期收口、协议帧组装与背压保护。
- * 回合的开启到派发（InputCoordinator）、话轮落库（CallTurnLedger）、模型软结束（SoftHangup）、
- * 程序触发话轮的登记/取消（TriggeredTurns）、媒体就绪（MediaReadiness）与通话事件内容
- * （CallEventSource）各自成模块。
+ * - CallDownlink：发帧出口、WS 背压保护、在途工作登记
+ * 本类只做：消息分发、维度间的协调、生命周期收口。
  */
-import { randomUUID } from 'node:crypto';
 import type {
   CallEvent,
   ClientWsCapabilities,
   ClientWsMessage,
   ModelExecState,
   RealtimeVoiceProvider,
-  ServerWsMessage,
   VoiceProfile,
   WsAudioContract
 } from '@siren/contracts';
 import { WS_PROTOCOL_VERSION, WS_CLOSE_CODES } from '@siren/contracts';
-import type { CoreBridge, CoreCallTrigger } from '@siren/core-bridge';
+import type { CoreBridge } from '@siren/core-bridge';
 import type { CallSessionsRepository, CallTurnsRepository } from '@siren/storage';
-import { errorFields, type Logger } from '@siren/telemetry';
+import type { Logger } from '@siren/telemetry';
 import type { SirenConfig } from './config.ts';
 import { CallStateMachine } from './call-state-machine.ts';
+import { CallDownlink } from './call-downlink.ts';
 import { CallEventNotifier } from './call-events.ts';
 import { CallEventSource } from './call-event-source.ts';
 import { CallTurnLedger, type CallUserAudioDeps } from './call-turn-ledger.ts';
@@ -40,9 +41,8 @@ import { InputCoordinator } from './input-coordinator.ts';
 import { MediaReadiness } from './media-readiness.ts';
 import { OutputEngine } from './output-engine.ts';
 import type { ResponsePlan } from './output-plan.ts';
-import { ProactiveGate } from './proactive-gate.ts';
+import { ProactiveTurns } from './proactive-turns.ts';
 import { SoftHangup } from './soft-hangup.ts';
-import { TriggeredTurns } from './triggered-turns.ts';
 import type { FillerManager } from './filler-manager.ts';
 
 export interface CallSessionDeps {
@@ -74,16 +74,15 @@ export interface CallSessionDeps {
 export class CallSession {
   readonly stateMachine: CallStateMachine;
   private readonly log: Logger;
+  private readonly downlink: CallDownlink;
   private readonly eventSource: CallEventSource;
   private readonly ledger: CallTurnLedger;
   private readonly guard: CaptureGuard;
   private readonly media: MediaReadiness;
   private readonly output: OutputEngine;
   private readonly input: InputCoordinator;
-  private readonly triggered: TriggeredTurns;
+  private readonly proactive: ProactiveTurns;
   private readonly hangup = new SoftHangup();
-  private readonly proactive: ProactiveGate;
-  private readonly pendingWork = new Set<Promise<unknown>>();
   private muted = false;
   private closing = false;
   private closed = false;
@@ -93,7 +92,14 @@ export class CallSession {
     this.stateMachine = new CallStateMachine((from, to, at) => {
       this.log.info('call_state', { from, to, at });
     });
-    const { realtime } = deps.config;
+    this.downlink = new CallDownlink(this.log, {
+      send: deps.send,
+      bufferedAmount: deps.bufferedAmount,
+      maxBufferedBytes: deps.config.ws.maxBufferedBytes,
+      isEnded: () => this.closed,
+      isClosing: () => this.closed || this.closing,
+      onBackpressureOverflow: () => this.destroy('backpressure_overflow', { code: WS_CLOSE_CODES.BACKPRESSURE_OVERFLOW, reason: 'backpressure overflow' })
+    });
     this.eventSource = new CallEventSource(deps.events, deps.callId, deps.conversationId);
     this.ledger = new CallTurnLedger({
       turnsRepo: deps.turnsRepo,
@@ -105,24 +111,31 @@ export class CallSession {
       inputSampleRate: deps.voice.inputSampleRate,
       outputSampleRate: deps.voice.outputSampleRate,
       logger: deps.logger,
-      track: (work) => this.own(work)
+      track: (work) => this.downlink.own(work)
     });
-    this.guard = new CaptureGuard(deps.voice.inputSampleRate, realtime.capturePreRollMs);
+    this.guard = new CaptureGuard(deps.voice.inputSampleRate, deps.config.realtime.capturePreRollMs);
     this.media = new MediaReadiness({
       guard: this.guard,
       events: this.eventSource,
       timeoutMs: deps.config.mediaReadyTimeoutMs,
-      sendJson: (message) => this.sendJson(message),
+      sendJson: (message) => this.downlink.sendJson(message),
       log: this.log,
       onTimeout: () => this.destroy('media_failed', { code: 1000, reason: 'media not ready' })
     });
     this.output = this.buildOutputEngine();
     this.input = this.buildInputCoordinator();
-    this.triggered = new TriggeredTurns(this.log, deps.cancelOpportunity);
-    this.proactive = new ProactiveGate(realtime.proactiveIdleMs);
-    this.proactive.onOpportunity = (opportunityId) => this.startTriggeredTurn('proactive_opportunity', opportunityId, null);
-    void this.deps.fillers.preload();
-    this.deps.sessionsRepo?.markStarted(deps.callId, Date.now());
+    this.proactive = new ProactiveTurns({
+      idleMs: deps.config.realtime.proactiveIdleMs,
+      log: this.log,
+      ledger: this.ledger,
+      canStart: () => !this.closed && !this.closing && !this.muted,
+      start: (turnId, trigger, metrics) => {
+        this.output.startResponse({ turnId, userText: '', trigger, metrics });
+      },
+      ...(deps.cancelOpportunity ? { cancelOpportunity: deps.cancelOpportunity } : {})
+    });
+    void deps.fillers.preload();
+    deps.sessionsRepo?.markStarted(deps.callId, Date.now());
     this.log.info('call_started', { voice_profile: deps.profile.id, handoff_degraded: deps.handoff.degraded });
   }
 
@@ -148,6 +161,15 @@ export class CallSession {
     return this.output.modelBusy || this.output.hasUnsettledAudio;
   }
 
+  /** 等在途工作（存盘、合成退出）真正结束 */
+  settled(): Promise<void> {
+    return this.downlink.settled();
+  }
+
+  // -------------------------------------------------------------------------
+  // 装配：把各维度接到一起
+  // -------------------------------------------------------------------------
+
   /** 输出引擎及其与其它维度的协调：协议帧下发、模型状态、回复留档与收口 */
   private buildOutputEngine(): OutputEngine {
     const { deps } = this;
@@ -163,12 +185,11 @@ export class CallSession {
       realtime: deps.config.realtime,
       logger: deps.logger,
       port: {
-        sendJson: (message) => this.sendJson(message),
-        sendPcm: (header, audio) => this.sendPcm(header, audio),
+        sendJson: (message) => this.downlink.sendJson(message),
+        sendPcm: (header, audio) => this.downlink.sendPcm(header, audio),
         userInputOpen: () => this.input.isOpen,
         onModelState: (state, responseId) => this.onModelState(state, responseId),
         onQueueMaybeEmpty: () => this.onOutputMaybeEmpty(),
-        onAdmitted: (turnId, estTurnId) => this.triggered.noteAdmitted(turnId, estTurnId),
         onResponseSynthesized: (plan) => {
           // 回复音频是生成侧事实：合成收口即留档，不等客户端的播放回执
           this.ledger.archiveReply(plan, this.output.replyFrames);
@@ -198,7 +219,7 @@ export class CallSession {
         ...(deps.hotwords?.length ? { hotwords: deps.hotwords } : {})
       },
       ledger: this.ledger,
-      sendJson: (message) => this.sendJson(message),
+      sendJson: (message) => this.downlink.sendJson(message),
       isEnded: () => this.closed || this.closing,
       output: {
         interruptedTarget: () => this.output.interruptedTarget(),
@@ -208,7 +229,7 @@ export class CallSession {
       onStateChanged: () => this.updateProactive(),
       onSpeechStarted: () => {
         this.cancelHangup('new_input'); // 她又开口了：取消模型挂断的 linger
-        this.triggered.cancelAll(); // 用户先开口：取消尚未执行的机会，优先用户输入
+        this.proactive.speechStarted(); // 用户先开口：取消尚未执行的机会，优先用户输入
       },
       onUserCommitted: () => {
         this.proactive.noteUserActivity();
@@ -262,7 +283,7 @@ export class CallSession {
         this.destroy('user_hangup', { code: 1000, reason: 'user hangup' });
         break;
       case 'ping':
-        this.sendJson({ t: 'pong' });
+        this.downlink.sendJson({ t: 'pong' });
         break;
     }
   }
@@ -275,16 +296,20 @@ export class CallSession {
     this.input.onAudio(pcm, range);
   }
 
+  // -------------------------------------------------------------------------
+  // 生命周期
+  // -------------------------------------------------------------------------
+
   /** A11：模型提出挂断——立即回执；真正结束等应播内容收口后 linger，期间她开口则取消。 */
   requestHangup(lingerMs?: number): { accepted: boolean; state: string } {
     if (this.closed || this.closing) return { accepted: false, state: 'ended' };
     const linger = lingerMs ?? this.deps.config.hangupLingerMs ?? 15_000;
     this.hangup.request(linger);
-    this.sendJson({ t: 'notice', code: 'hangup_pending', message: `他想挂电话了：等这段说完（约 ${Math.round(linger / 1000)} 秒内不开口就结束），你要是想再说就开口。` });
+    this.downlink.sendJson({ t: 'notice', code: 'hangup_pending', message: `他想挂电话了：等这段说完（约 ${Math.round(linger / 1000)} 秒内不开口就结束），你要是想再说就开口。` });
     this.log.info('hangup_requested', { linger_ms: linger, state: this.state });
     if (this.stateMachine.is('active')) {
       this.stateMachine.transition('ending');
-      this.sendJson({ t: 'state', state: 'ending' });
+      this.downlink.sendJson({ t: 'state', state: 'ending' });
     }
     this.updateProactive();
     this.maybeStartHangupLinger();
@@ -299,10 +324,9 @@ export class CallSession {
       this.media.dispose();
       this.hangup.dispose();
       this.proactive.destroy();
-      this.triggered.cancelAll();
       this.input.endForShutdown();
       this.deps.environment?.shutdown();
-      this.own(this.output.shutdown().then(() => this.ledger.flushCommitted()));
+      this.downlink.own(this.output.shutdown().then(() => this.ledger.flushCommitted()));
       this.stateMachine.forceEnded();
       this.deps.sessionsRepo?.markEnded(this.deps.callId, Date.now(), reason === 'media_failed' || reason === 'backpressure_overflow' ? 'error' : 'ended');
       this.eventSource.ended(reason);
@@ -323,7 +347,7 @@ export class CallSession {
     if (clientProtocol !== WS_PROTOCOL_VERSION) {
       // 旧客户端按旧取消语义接入会破坏续播链：明确拒绝并要求刷新，不悄悄放行
       this.log.warn('ws_protocol_version_mismatch', { client_protocol: clientProtocol ?? null, server_protocol: WS_PROTOCOL_VERSION });
-      this.sendJson({ t: 'error', code: 'unsupported_protocol', message: `client protocol ${clientProtocol ?? 'unknown'} is not supported; refresh the page` });
+      this.downlink.sendJson({ t: 'error', code: 'unsupported_protocol', message: `client protocol ${clientProtocol ?? 'unknown'} is not supported; refresh the page` });
       this.deps.close(WS_CLOSE_CODES.UNSUPPORTED_PROTOCOL, 'unsupported client protocol');
       return;
     }
@@ -333,7 +357,7 @@ export class CallSession {
       format: 'pcm16'
     };
     const { vad } = this.deps.config.realtime;
-    this.sendJson({
+    this.downlink.sendJson({
       t: 'ready',
       protocol: WS_PROTOCOL_VERSION,
       audio,
@@ -345,22 +369,21 @@ export class CallSession {
       },
       handoff_degraded: this.deps.handoff.degraded
     });
-    this.sendJson({ t: 'state', state: this.state });
+    this.downlink.sendJson({ t: 'state', state: this.state });
   }
 
   private handleMediaReady(message: Extract<ClientWsMessage, { t: 'media_ready' }>): void {
     if (!this.media.markReady(message.capture_id, message.output, message.detail)) return;
     if (this.stateMachine.is('idle')) this.stateMachine.transition('active');
-    this.sendJson({ t: 'state', state: 'active' });
+    this.downlink.sendJson({ t: 'state', state: 'active' });
     // 接通开场占用初始静默段的机会（没有宿主会话上下文的通话没有开场机会）；
     // 事件先入队即返回，开场话轮由宿主队列调度
-    this.proactive.markOpeningConsumed();
-    if (this.deps.conversationId) this.startTriggeredTurn('call_opening', `opp_open_${randomUUID().slice(0, 8)}`, this.media.connectedEventId);
+    if (this.deps.conversationId) this.proactive.openCall(this.media.connectedEventId);
     this.updateProactive();
   }
 
   // -------------------------------------------------------------------------
-  // 用户回合
+  // 维度间的协调
   // -------------------------------------------------------------------------
 
   private setMuted(muted: boolean, pos: number): void {
@@ -379,12 +402,8 @@ export class CallSession {
     this.updateProactive();
   }
 
-  // -------------------------------------------------------------------------
-  // 回复收口
-  // -------------------------------------------------------------------------
-
   private onModelState(state: ModelExecState, responseId?: string): void {
-    this.sendJson({ t: 'model_state', state, ...(responseId ? { response_id: responseId } : {}) });
+    this.downlink.sendJson({ t: 'model_state', state, ...(responseId ? { response_id: responseId } : {}) });
     this.updateProactive();
   }
 
@@ -393,31 +412,19 @@ export class CallSession {
     this.maybeStartHangupLinger();
   }
 
-  /** 一条回复的输出终态已确定（正常收口、失败，或通话终结） */
+  /** 一条回复的输出终态已确定（正常收口、失败，或通话终结）：对应的话轮在此落库 */
   private onResponseSettled(plan: ResponsePlan): void {
-    if (!this.triggered.isTriggered(plan.responseId)) {
+    if (!this.proactive.responseSettled(plan)) {
       const metrics = this.ledger.settleResponse(plan);
-      if (metrics) this.sendJson({ t: 'metrics', metrics });
+      if (metrics) this.downlink.sendJson({ t: 'metrics', metrics });
     }
-    this.triggered.forget(plan.responseId);
     this.updateProactive();
     this.maybeStartHangupLinger();
   }
 
-  // -------------------------------------------------------------------------
-  // 程序触发的通话话轮（开场机会 / 主动发言机会）：同一事件入口与输出队列
-  // -------------------------------------------------------------------------
-
-  private startTriggeredTurn(kind: CoreCallTrigger['kind'], opportunityId: string, eventId: string | null): void {
-    if (this.closed || this.closing || this.muted) return;
-    this.triggered.begin(kind, opportunityId, eventId, (turnId, trigger) => {
-      const record = this.ledger.open(null);
-      this.output.startResponse({ turnId, userText: '', trigger, metrics: record.metrics });
-    });
-  }
-
+  /** 主动发言门禁的六个条件全部来自各维度的当前状态；任何一维变化都在这里重算 */
   private updateProactive(): void {
-    this.proactive.update({
+    this.proactive.refresh({
       callActive: this.stateMachine.is('active') && this.media.isOutputReady,
       userInputOpen: this.input.isOpen,
       modelBusy: this.output.modelBusy,
@@ -436,7 +443,7 @@ export class CallSession {
     if (generation === null) return;
     if (this.stateMachine.is('ending')) {
       this.stateMachine.transition('active');
-      this.sendJson({ t: 'state', state: 'active' });
+      this.downlink.sendJson({ t: 'state', state: 'active' });
     }
     this.log.info('hangup_cancelled', { reason, generation });
   }
@@ -449,47 +456,15 @@ export class CallSession {
       this.log.info('call_hangup_linger_elapsed', { generation });
       this.destroy('model_hangup', { code: 1000, reason: 'linger elapsed without new speech' });
     });
-    if (started) this.sendJson({ t: 'notice', code: 'hangup_linger', message: `${Math.round(started.lingerMs / 1000)} 秒内不开口就挂断。` });
+    if (started) this.downlink.sendJson({ t: 'notice', code: 'hangup_linger', message: `${Math.round(started.lingerMs / 1000)} 秒内不开口就挂断。` });
   }
 
   // -------------------------------------------------------------------------
-  // 输出
+  // 环境观察
   // -------------------------------------------------------------------------
 
   /** 环境观察（O 的正式结果的投递投影）→ 宿主上下文映射 */
   emitEnvironmentObservation(observation: CallEvent['observation']): void {
     this.eventSource.environment(observation);
-  }
-
-  private sendPcm(header: { response_id: string; segment_id: string; sequence: number; attempt_id: string; rate: number; bytes: number }, audio: Buffer): boolean {
-    if (this.closed || this.closing) return false;
-    if (this.deps.bufferedAmount() > this.deps.config.ws.maxBufferedBytes) {
-      this.log.error('ws_backpressure_overflow', { buffered: this.deps.bufferedAmount() });
-      // 网络停滞：完整 teardown（取消/落库/吊销 token/移除注册），不留 zombie session
-      this.destroy('backpressure_overflow', { code: WS_CLOSE_CODES.BACKPRESSURE_OVERFLOW, reason: 'backpressure overflow' });
-      return false;
-    }
-    this.sendJson({ t: 'pcm', ...header });
-    this.deps.send('binary', audio);
-    return true;
-  }
-
-  private sendJson(message: ServerWsMessage): void {
-    if (this.closed) return;
-    this.deps.send(JSON.stringify(message));
-  }
-
-  private own<T>(work: Promise<T>): Promise<T> {
-    this.pendingWork.add(work);
-    void work.then(
-      () => { this.pendingWork.delete(work); },
-      (error) => { this.pendingWork.delete(work); this.log.warn('call_work_failed', errorFields(error)); }
-    );
-    return work;
-  }
-
-  async settled(): Promise<void> {
-    // 关闭后不再接纳新输入；结束处理可能继续登记音频保存/TTS 退出任务
-    while (this.pendingWork.size > 0) await Promise.allSettled([...this.pendingWork]);
   }
 }

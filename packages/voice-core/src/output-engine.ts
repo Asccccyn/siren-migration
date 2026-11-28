@@ -21,7 +21,7 @@ import type { SirenConfig } from './config.ts';
 import { resolveStyle } from './emotion.ts';
 import type { FillerManager } from './filler-manager.ts';
 import { FillerGate } from './filler-gate.ts';
-import { CallOutputQueue, ResponsePlan, type PcmFrameHeader } from './output-plan.ts';
+import { CallOutputQueue, ResponsePlan, segmentAudioMs, type PcmFrameHeader } from './output-plan.ts';
 import { PlaybackReceipts, type PlaybackReceiptMessage } from './playback-receipts.ts';
 import { SegmentSynthesizer } from './segment-synthesizer.ts';
 import { SentenceSplitter } from './sentence-splitter.ts';
@@ -82,7 +82,10 @@ export class OutputEngine {
   constructor(private readonly deps: OutputEngineDeps) {
     this.log = deps.logger.child({ component: 'output-engine', call_id: deps.callId });
     this.style = resolveStyle(deps.profile);
-    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (plan) => this.settlePlan(plan));
+    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (segment) => {
+      // 片段已有播放终态：它的音频不再是"未播"，从未播水位里扣除
+      this.synth.noteConsumed(segmentAudioMs(segment));
+    }, (plan) => this.settlePlan(plan));
     this.synth = new SegmentSynthesizer({
       callId: deps.callId,
       profile: deps.profile,
@@ -319,6 +322,10 @@ export class OutputEngine {
     if (!plan || plan.state === 'terminal') return null;
     for (const segment of plan.terminate('discarded')) this.synth.abortSegment(segment.segmentId);
     this.receipts.clearFor(plan);
+    // 被舍弃的已下发音频同样离开了"未播"集合：客户端丢掉这些缓冲，水位要跟着降
+    for (const segment of plan.segments) {
+      if (segment.sentSamples > 0 && segment.playback.state === 'cancelled') this.synth.noteConsumed(segmentAudioMs(segment));
+    }
     this.fillerGate.cancel(responseId);
     plan.endAnnounced = true;
     this.deps.port.sendJson({ t: 'output_discarded', response_id: responseId, reason });

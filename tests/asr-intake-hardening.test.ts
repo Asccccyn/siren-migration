@@ -91,8 +91,8 @@ describe('CallSession：空草稿如实作废（不再静默）', () => {
     rig.client.startInput('in_empty');
     rig.client.voice(false);
     await rig.client.feed(600);
-    await until(() => rig.client.turnRows().length === 1, 4000, 'turn recorded');
-    const row = rig.client.turnRows()[0]!;
+    await until(() => rig.client.userTurnRows().length === 1, 4000, 'turn recorded');
+    const row = rig.client.userTurnRows()[0]!;
     expect(row.outcome).toBe('asr_empty'); // R7：空草稿话轮必须落库（此前直接丢弃）
     expect(row.user_text).toBeNull();
     expect(row.assistant_text).toBeNull();
@@ -112,7 +112,7 @@ describe('单回合音频预算超限即明确失败（S1011-025）', () => {
     expect(error.input_id).toBe('in_long');
     expect(framesOf(rig.h, 'input_state').some((frame) => frame.state === 'failed')).toBe(true);
     expect(rig.core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
-    const rows = rig.client.turnRows();
+    const rows = rig.client.userTurnRows();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.user_text).toBe('今天天气'); // 超限前已识别出的草稿留档
   });

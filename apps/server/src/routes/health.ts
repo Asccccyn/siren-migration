@@ -14,12 +14,18 @@ export interface HealthDeps {
   localTts: (() => Promise<{ ok: boolean; state: string }>) | null;
 }
 
+/**
+ * 健康检查等待本地 TTS 探测的上限。探测自己的超时（LOCAL_TTS_CONNECT_TIMEOUT_MS）更长，
+ * 本地服务挂起时 /health 不能跟着一起等——那会让依赖它的监控与编排误判 Siren 本身失联。
+ */
+const LOCAL_TTS_PROBE_BOUND_MS = 1000;
+
 export function registerHealthRoute(app: FastifyInstance, deps: HealthDeps): void {
   app.get('/health', async () => {
     let localTts: { configured: false } | { configured: true; state: string; ok: boolean };
     if (deps.localTts) {
-      const health = await deps.localTts();
-      localTts = { configured: true, state: health.state, ok: health.ok };
+      const health = await bounded(deps.localTts(), LOCAL_TTS_PROBE_BOUND_MS);
+      localTts = health ? { configured: true, state: health.state, ok: health.ok } : { configured: true, state: 'probe_timeout', ok: false };
     } else {
       localTts = { configured: false };
     }
@@ -31,9 +37,22 @@ export function registerHealthRoute(app: FastifyInstance, deps: HealthDeps): voi
       providers: deps.providers,
       filler_enabled: deps.fillerEnabled,
       active_calls: deps.activeCalls(),
-      // 本地推理服务的就绪状态可区分：ready / loading / error / unreachable / 未选用
+      // 本地推理服务的就绪状态可区分：ready / loading / error / unreachable / probe_timeout / 未选用
       local_tts: localTts,
       tts_queue: deps.ttsQueue()
     };
   });
+}
+
+/** 超过 boundMs 仍未返回则按 null 处理（迟到的结果丢弃，不影响本次响应） */
+async function bounded<T>(work: Promise<T>, boundMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), boundMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

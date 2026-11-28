@@ -33,7 +33,7 @@ describe('已生成原文在打断/挂断下不丢失', () => {
     h.session.handleMessage({ t: 'hangup' });
     await h.session.settled();
     await tick();
-    const rows = client.turnRows();
+    const rows = client.userTurnRows();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ id: aId, assistant_text: GENERATED, outcome: 'interrupted', interrupted: 1 });
     // 一个字都还没出声：播放证据不是"已听"

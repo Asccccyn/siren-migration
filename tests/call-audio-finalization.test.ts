@@ -7,6 +7,9 @@ import type { CallTurnAudio } from '@siren/contracts';
 import type { CallSession } from '@siren/voice-core';
 import { buildTestApp, fastHandoffConfig, waitFor } from './helpers.ts';
 
+/** 只取用户话轮：排除接通开场话轮（trigger-*，没有用户原话） */
+const userTurns = (turns: CallTurnAudio[]): CallTurnAudio[] => turns.filter((turn) => !turn.turn_id.startsWith('trigger-'));
+
 for (const outcome of ['complete', 'partial', 'empty'] as const) it(`通话媒体收尾：${outcome}，结束会话后仍等待实际保存`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'siren-audio-finalized-'));
   let release!: () => void;
@@ -77,19 +80,21 @@ for (const outcome of ['complete', 'partial', 'empty'] as const) it(`通话媒�
       await waitFor(() => archiveStarted);
       const pending = await siren.app.inject({ method: 'GET', url: '/v1/calls/' + callId + '/turn-audio' });
       expect(pending.json<{ audio_finalized: boolean }>().audio_finalized).toBe(false);
-      expect(pending.json<{ turns: CallTurnAudio[] }>().turns[0]!.reply_audio).toBeNull();
+      expect(userTurns(pending.json<{ turns: CallTurnAudio[] }>().turns)[0]!.reply_audio).toBeNull();
     }
     release();
     await session!.settled();
     const finished = await siren.app.inject({ method: 'GET', url: '/v1/calls/' + callId + '/turn-audio' });
     const snapshot = finished.json<{ audio_finalized: boolean; turns: CallTurnAudio[] }>();
     expect(snapshot.audio_finalized).toBe(true);
-    expect(snapshot.turns).toHaveLength(1);
+    // 清单里还有接通开场话轮（trigger-*，没有用户原话）；这里核对的是用户话轮的音频收尾
+    const turns = userTurns(snapshot.turns);
+    expect(turns).toHaveLength(1);
     if (outcome === 'empty') {
-      expect(snapshot.turns[0]!.reply_audio).toBeNull();
+      expect(turns[0]!.reply_audio).toBeNull();
     } else {
-      expect(snapshot.turns[0]!.reply_audio!.completeness).toBe(outcome);
-      const audio = await siren.app.inject({ method: 'GET', url: '/v1/voice-assets/' + snapshot.turns[0]!.reply_audio!.asset_id + '/audio' });
+      expect(turns[0]!.reply_audio!.completeness).toBe(outcome);
+      const audio = await siren.app.inject({ method: 'GET', url: '/v1/voice-assets/' + turns[0]!.reply_audio!.asset_id + '/audio' });
       expect(audio.statusCode).toBe(200);
       expect(audio.rawPayload.subarray(0, 4).toString()).toBe('RIFF');
     }

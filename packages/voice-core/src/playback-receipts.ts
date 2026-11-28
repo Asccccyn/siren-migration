@@ -10,11 +10,9 @@
  *
  * 客户端始终不回执时由看门狗收口为 unknown，不让它永远占住输出队列。
  */
-import { REALTIME_OUTPUT_SAMPLE_RATE } from '@siren/contracts';
-import { pcmDurationMs } from '@siren/audio';
 import type { Logger } from '@siren/telemetry';
 import type { CallOutputQueue, OutputSegment, ResponsePlan } from './output-plan.ts';
-import { isTerminalPlayback } from './output-plan.ts';
+import { isTerminalPlayback, segmentAudioMs } from './output-plan.ts';
 
 export interface PlaybackReceiptMessage {
   response_id: string;
@@ -26,25 +24,29 @@ export interface PlaybackReceiptMessage {
 export class PlaybackReceipts {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  /** log 由输出引擎传入（已带 call_id 作用域） */
+  /**
+   * onSegmentClosed：该片段已有播放终态（或等不到回执）——它的音频不会再变回"未播"，
+   * 调用方据此重估客户端未播水位。onSettled：可能使整条回复收口。
+   */
   constructor(
     private readonly log: Logger,
     private readonly queue: CallOutputQueue,
     private readonly noProgressMs: number,
+    private readonly onSegmentClosed: (segment: OutputSegment) => void,
     private readonly onSettled: (plan: ResponsePlan) => void
   ) {}
 
   /** 片段已下发：客户端迟迟不回执时在"音频时长 + 无进展期限"后记为 unknown */
   arm(plan: ResponsePlan, segment: OutputSegment): void {
-    const audioMs = pcmDurationMs(segment.sentSamples * 2, segment.sampleRate ?? REALTIME_OUTPUT_SAMPLE_RATE);
     const timer = setTimeout(() => {
       this.timers.delete(segment.segmentId);
       if (segment.playback.state === 'sent') {
         segment.playback.state = 'unknown';
         this.log.warn('playback_receipt_missing', { segment_id: segment.segmentId });
+        this.onSegmentClosed(segment);
         this.onSettled(plan);
       }
-    }, audioMs + this.noProgressMs * 2);
+    }, segmentAudioMs(segment) + this.noProgressMs * 2);
     timer.unref?.();
     this.timers.set(segment.segmentId, timer);
   }
@@ -66,6 +68,7 @@ export class PlaybackReceipts {
     segment.playback.playedSamples = Math.max(segment.playback.playedSamples, message.played_samples);
     segment.playback.state =
       segment.state === 'sent' && segment.totalSamples !== null && message.played_samples >= segment.totalSamples ? 'drained' : 'partial';
+    this.onSegmentClosed(segment);
     this.onSettled(plan);
   }
 
@@ -77,6 +80,7 @@ export class PlaybackReceipts {
     this.clear(segment.segmentId);
     segment.playback.playedSamples = Math.max(segment.playback.playedSamples, message.played_samples);
     segment.playback.state = 'failed';
+    this.onSegmentClosed(segment);
     this.onSettled(plan);
   }
 
