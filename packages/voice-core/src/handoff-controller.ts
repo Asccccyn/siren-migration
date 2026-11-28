@@ -58,10 +58,13 @@ const HANDOFF_CUE_RE = /(你(说|讲|来|回答吧|回答|说说|怎么看|觉�
 /** 第三人称转述/引用：等待意图不是她自己的 */
 const THIRD_PERSON_LEAD = /(他|她|它|他们|她们|老板|妈|爸|妈妈|爸爸|老师|同事|朋友|医生|客服|人家)[^，。！？]{0,6}(让|叫|要|跟|和|对|说|吩咐|嘱咐)/;
 const SENTENCE_END = /[。！？!?…；;：:]$/;
+/** 明确表示未说完的尾标点（省略号、冒号、逗号、顿号） */
+const INCOMPLETE_PUNCT_END = /(……|…|\.{2,}|[：:，,、])$/;
+const TRAILING_PUNCT = /[。！？!?…；;：:，,、.\s]+$/;
 
 /** 取草稿最后一个分句（按标点与空白切分） */
 function lastClause(text: string): string {
-  const clauses = text.trim().split(/[，,。！？!?…；;、\s]+/).filter((clause) => clause.length > 0);
+  const clauses = text.trim().split(/[，,。！？!?…；;：:、\s]+/).filter((clause) => clause.length > 0);
   return clauses.length > 0 ? clauses[clauses.length - 1]! : '';
 }
 
@@ -83,20 +86,32 @@ export function detectExplicitWait(text: string): boolean {
   return true;
 }
 
-/** 明显未完成：草稿最后没有句末标点，且最后一个分句以续说标志/语气停顿收尾 */
+/**
+ * 复审 D01：语义未完必须排在自动标点证据之前。
+ * 火山 ASR 开启 nlu_punctuate 后会对半句补上「因为……」「我想说的是：」「然后。」等标点，
+ * 因此不能因末尾有标点就排除 incomplete：
+ * 1) 末尾是省略号/冒号/逗号/顿号（且非明确交棒口令）→ 未完成；
+ * 2) 剥去尾标点后，最后分句以续说连接词/未完引导词收尾（且非明确交棒口令）→ 未完成。
+ */
 export function detectIncomplete(text: string): boolean {
   const trimmed = text.trim();
-  if (!trimmed || SENTENCE_END.test(trimmed)) return false;
-  return CONTINUATION_RE.test(lastClause(trimmed)) || CONTINUATION_RE.test(trimmed);
+  if (!trimmed) return false;
+  const clause = lastClause(trimmed);
+  if (HANDOFF_CUE_RE.test(clause)) return false;
+  if (INCOMPLETE_PUNCT_END.test(trimmed)) return true;
+  const stripped = trimmed.replace(TRAILING_PUNCT, '');
+  if (!stripped) return false;
+  return CONTINUATION_RE.test(clause) || CONTINUATION_RE.test(stripped);
 }
 
-/** 较强完整证据：最后一个分句已被识别固定、以句末标点收尾，或给出明确交棒口令 */
+/** 较强完整证据：最后一个分句已被识别固定、以句末标点收尾，或给出明确交棒口令（前提非明确等待/未完成） */
 function hasStrongCompletion(input: EndpointJudgeInput): boolean {
   const text = input.text.trim();
   if (!text) return false;
+  if (detectExplicitWait(text) || detectIncomplete(text)) return false;
   if (HANDOFF_CUE_RE.test(lastClause(text))) return true;
   const allDefinite = input.definiteText.trim() === text;
-  return allDefinite && SENTENCE_END.test(text) && !detectIncomplete(text);
+  return allDefinite && SENTENCE_END.test(text);
 }
 
 /**

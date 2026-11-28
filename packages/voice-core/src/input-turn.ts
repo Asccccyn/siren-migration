@@ -40,6 +40,8 @@ export interface InputTurnHooks {
   onDraft(text: string, revision: number): void;
   /** 最后一段有声结束（声学事实，用于延迟口径） */
   onVoiceOff?(): void;
+  /** 复审 D03：在声纹核验未决期间她重新起声续说，通知协调器中止旧核验并继续同一回合 */
+  onVerifyRevoked?(): void;
   onState(state: InputState, reason?: string): void;
   onDone(outcome: InputOutcome): void;
 }
@@ -68,7 +70,7 @@ export interface InputTurnParams {
 export class InputTurn {
   readonly inputId: string;
   private readonly log: Logger;
-  private state: 'open' | 'finalizing' | 'done' = 'open';
+  private state: 'open' | 'finalizing' | 'verifying' | 'done' = 'open';
   private readonly audio = new PositionedAudio();
   private audioFromPos: number;
   private readonly draft = new TranscriptDraft();
@@ -109,7 +111,37 @@ export class InputTurn {
   }
 
   get isFinalizing(): boolean {
-    return this.state === 'finalizing';
+    return this.state === 'finalizing' || this.state === 'verifying';
+  }
+
+  get isVerifying(): boolean {
+    return this.state === 'verifying';
+  }
+
+  get capturedDurationMs(): number {
+    return this.msFor(this.audio.byteLength >> 1);
+  }
+
+  /** D03：随时读取当前已采到的原声快照，供早核验、采集换代与挂断留档 */
+  snapshotPcm(): Buffer[] {
+    return this.collectPcm();
+  }
+
+  /** 协调器越过声纹/归属不可撤销点后正式封口本回合 */
+  completeCommit(): boolean {
+    if (this.state !== 'verifying') return false;
+    this.state = 'done';
+    this.deps.hooks.onState('committed');
+    return true;
+  }
+
+  /** 协调器在早核验或终稿核验拒绝（旁人/未验证）时关闭本回合 */
+  completeCancelled(): boolean {
+    if (this.state === 'done') return false;
+    this.state = 'done';
+    this.finalizeGeneration += 1;
+    this.abortStreams();
+    return true;
   }
 
   get currentText(): string {
@@ -168,7 +200,14 @@ export class InputTurn {
       this.everVoiced = true;
       this.voiced = true;
       this.unvoicedFromPos = null;
-      if (this.state === 'finalizing') this.revokeFinalize();
+      if (this.state === 'finalizing') {
+        this.revokeFinalize();
+      } else if (this.state === 'verifying') {
+        // D03：声纹核验尚未落定期间她再次起声——立即撤销待提交状态、中止旧核验并续开新流，
+        // 中间已到达的 PCM 全部保留在 this.audio 中，按边界零漏音续接同一回合
+        this.revokeFinalize();
+        this.deps.hooks.onVerifyRevoked?.();
+      }
       if (this.state === 'open' && this.current?.state !== 'open') this.resumeStream(pos, now);
       if (this.state === 'open') this.deps.hooks.onState('speech');
       return;
@@ -177,7 +216,7 @@ export class InputTurn {
     this.voiced = false;
     this.unvoicedFromPos = pos;
     this.deps.hooks.onVoiceOff?.();
-    if (this.state === 'finalizing') return;
+    if (this.state === 'finalizing' || this.state === 'verifying') return;
     if (this.current?.state === 'open' && this.wantsRoll) this.rollCurrent();
   }
 
@@ -192,7 +231,7 @@ export class InputTurn {
   /** 静音/挂断前的显式收口：有话就交棒，没话就作废 */
   async finalizeNow(): Promise<void> {
     if (this.state !== 'open') return;
-    await this.beginFinalize();
+    await this.beginFinalize({ forced: true });
   }
 
   cancel(reason: InputCancelReason): void {
@@ -357,7 +396,7 @@ export class InputTurn {
     }
   }
 
-  private async beginFinalize(): Promise<void> {
+  private async beginFinalize(opts?: { forced?: boolean }): Promise<void> {
     if (this.state !== 'open') return;
     this.state = 'finalizing';
     const generation = ++this.finalizeGeneration;
@@ -396,8 +435,18 @@ export class InputTurn {
       this.cancel('no_speech');
       return;
     }
-    this.state = 'done';
-    this.deps.hooks.onState('committed');
+    // 复审 D01：ASR 终稿可能首次给出「让我想想」或带标点半句「因为……」，必须跨不可撤销点前重评！
+    if (!opts?.forced) {
+      const postEval = this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText }, 0);
+      if (postEval.verdict === 'explicit_wait' || postEval.verdict === 'incomplete') {
+        this.state = 'open';
+        this.unvoicedFromPos = this.deps.guard.position;
+        this.deps.hooks.onState(postEval.state);
+        return;
+      }
+    }
+    // 复审 D03：进入 verifying 等待协调器完成声纹归属核验；未越过不可撤销点前不置 done、不提前发 committed
+    this.state = 'verifying';
     this.deps.hooks.onDone({
       kind: 'committed',
       inputId: this.inputId,

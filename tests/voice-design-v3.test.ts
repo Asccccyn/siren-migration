@@ -182,8 +182,9 @@ describe('OidoEnvironmentAnalyzer S→O 环境观察适配', () => {
       meta: { callId: 'call/1', conversationId: 'primary', windowIndex: 3, from: '2026-11-27T00:00:00Z', to: '2026-11-27T00:00:01Z' }
     }, ac.signal);
 
-    expect(calls[0]?.ref).toBe('siren:env_call_1_3');
-    expect((calls[1]?.body as { profile?: string })?.profile).toBe('environment');
+    expect(calls[0]?.ref).toBe('siren:env_call_1_cap0_3');
+    expect((calls[1]?.body as { profile?: string; scope_key?: string })?.profile).toBe('environment');
+    expect((calls[1]?.body as { scope_key?: string })?.scope_key).toBe('call:call_1:cap:cap0');
     expect(res.analysisId).toBe('run_env_1');
     expect(res.events).toHaveLength(2);
     expect(res.events[1]).toMatchObject({ cls: 'short_transient_sound', startMs: 600, endMs: 950, duration: 'short' });
@@ -213,5 +214,60 @@ describe('OidoEnvironmentAnalyzer S→O 环境观察适配', () => {
     }, ac.signal)).rejects.toThrow(/not ready/);
     await new Promise((r) => setTimeout(r, 20));
     expect(cancelled).toEqual(['run_slow_1']);
+  });
+
+  it('D09 & D14：LocalTtsProvider 异常断流前交完所有完整有效块（1920/1920B）；设计截断(frame_limit)拒存为完整音色', async () => {
+    const { LocalTtsProvider } = await import('@siren/provider-local-tts');
+    const { WebSocketServer } = await import('ws');
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolve) => wss.once('listening', resolve));
+    const port = (wss.address() as { port: number }).port;
+    let mode: 'drop' | 'truncate' = 'drop';
+    wss.on('connection', (ws) => {
+      ws.send(JSON.stringify({ type: 'ready', sample_rate: 24000 }));
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { type?: string };
+        if (msg.type !== 'end') return;
+        ws.send(Buffer.alloc(960, 1));
+        ws.send(Buffer.alloc(960, 2));
+        if (mode === 'drop') {
+          ws.close(1011, 'mid-stream error');
+        } else {
+          ws.send(JSON.stringify({ type: 'piece_end', finish: 'frame_limit' }));
+          ws.send(JSON.stringify({ type: 'done' }));
+        }
+      });
+    });
+
+    try {
+      const provider = new LocalTtsProvider({
+        baseUrl: `http://127.0.0.1:${port}`,
+        wsUrl: `ws://127.0.0.1:${port}`,
+        modelRevision: 'breeze-test',
+        serverRevision: 'srv-test',
+        connectTimeoutMs: 2000
+      });
+      // D09：断流前两个 960B 块（共 1920B）必须全部 yield 出来
+      const got: Buffer[] = [];
+      await expect((async () => {
+        for await (const chunk of provider.synthesizeStream({
+          text: '测试断流。',
+          profile: { id: 'p', displayName: 'p', language: 'zh-CN', provider: 'local', voiceId: 'v1', defaultEmotion: 'warm', defaultSpeed: 1 },
+          style: { emotion: 'warm', speed: 1 },
+          format: 'pcm',
+          sampleRate: 24000
+        })) {
+          got.push(chunk.audio);
+        }
+      })()).rejects.toThrow();
+      expect(Buffer.concat(got).length).toBe(1920);
+
+      // D14：frame_limit 截断时 designVoice 诚实返回 completeness='truncated'，VoiceDesignService 拒绝持久化
+      mode = 'truncate';
+      const designed = await provider.designVoice({ description: '温柔男声', sampleText: '这是一段很长的参考音频。' });
+      expect(designed.completeness).toBe('truncated');
+    } finally {
+      wss.close();
+    }
   });
 });

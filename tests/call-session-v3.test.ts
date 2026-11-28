@@ -36,7 +36,7 @@ describe('协议 v3 握手与媒体就绪', () => {
     expect(ready.protocol).toBe(WS_PROTOCOL_VERSION);
     expect(ready.audio).toEqual({ input_rate: 16000, output_rate: 24000, format: 'pcm16' });
     expect(ready.vad).toEqual({ confirm_ms: 200, short_burst_ms: 80, unvoiced_after_ms: 300 });
-    expect(ready.capabilities).toEqual({ server_handoff: true, segment_playback: true });
+    expect(ready.capabilities).toEqual({ server_handoff: true, segment_playback: true, server_floor_control: true });
     expect(ready.handoff_degraded).toBe(true); // 没有语义判定组件：界面必须如实显示
     expect(ready.playback_no_progress_ms).toBeGreaterThan(0); // 播放无进展看门狗由服务端统一下发，前端不自带常量
     expect(ready.vad).not.toHaveProperty('end_silence_ms');
@@ -456,7 +456,10 @@ describe('只暂停不取消：插话保留旧回复并排队（A05、A06）', (
   it('舍弃意图的判定：否定、转述、讨论、长句都不删', () => {
     expect(detectOutputIntent('别说了', { hasInterruptedResponse: true })).toBe('discard');
     expect(detectOutputIntent('你先别说完', { hasInterruptedResponse: true })).toBe('discard');
-    expect(detectOutputIntent('停一下', { hasInterruptedResponse: true })).toBe('discard');
+    // D06：临时「停一下」按暂停处理，不永久舍弃旧回复
+    expect(detectOutputIntent('停一下', { hasInterruptedResponse: true })).toBe('none');
+    expect(detectOutputIntent('先停一下', { hasInterruptedResponse: true })).toBe('none');
+    expect(detectOutputIntent('停掉', { hasInterruptedResponse: true })).toBe('discard');
     expect(detectOutputIntent('他说别说了', { hasInterruptedResponse: true })).toBe('none');
     expect(detectOutputIntent('不是让你别说', { hasInterruptedResponse: true })).toBe('none');
     expect(detectOutputIntent('别说了是什么意思', { hasInterruptedResponse: true })).toBe('none');

@@ -116,12 +116,14 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     );
   }
 
-  /** 声音设计：只用描述生成一段朗读样例文本的音频（不需要先有克隆素材） */
+  /** 声音设计：只用描述生成一段朗读样例文本的音频（不需要先有克隆素材）；D14 消费真实 completeness */
   async designVoice(request: VoiceDesignRequest, signal?: AbortSignal): Promise<VoiceDesignResult> {
     const seed = request.seed ?? 42;
     const parts: Buffer[] = [];
     let sampleRate = REALTIME_OUTPUT_SAMPLE_RATE;
+    let completeness: TtsCompleteness = 'unconfirmed';
     for await (const chunk of this.runSession({ instruction: `音色要求：${request.description}`, seed, text: request.sampleText }, signal)) {
+      if (chunk.finish) completeness = chunk.finish.completeness;
       parts.push(chunk.audio);
       sampleRate = chunk.sampleRate;
     }
@@ -131,7 +133,8 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
       sampleText: request.sampleText,
       seed,
       description: request.description,
-      modelRevision: this.config.modelRevision
+      modelRevision: this.config.modelRevision,
+      completeness
     };
   }
 
@@ -281,6 +284,11 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
         if (item.kind === 'closed') {
           if (signal?.aborted) throw ABORTED();
           if (sawDone) break;
+          // D09：异常断流前先交完所有已收到的完整有效采样（pending），绝不丢掉最后一块有效 PCM
+          if (pending) {
+            yield { audio: pending, sampleRate };
+            pending = null;
+          }
           throw this.closeError(item.code, item.reason);
         }
         const event = item.event;
@@ -302,7 +310,13 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
         if (sawDone) break;
       }
       if (signal?.aborted) throw ABORTED();
-      if (failure) throw failure;
+      if (failure) {
+        if (pending) {
+          yield { audio: pending, sampleRate };
+          pending = null;
+        }
+        throw failure;
+      }
       const completeness: TtsCompleteness = finishes.includes('frame_limit')
         ? 'truncated'
         : finishes.length > 0

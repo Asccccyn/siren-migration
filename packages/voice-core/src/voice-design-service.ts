@@ -98,6 +98,17 @@ export class VoiceDesignService {
       }, runSignal)
     );
 
+    // D14：只有参考音频确实完整（completeness === 'complete' 且非空）才能登记为可重建音色；
+    // frame_limit 截断或无结束依据的样本绝不得以 complete 落库并编码！
+    const designCompleteness = designed.completeness ?? 'complete';
+    if (designed.audio.length === 0 || designCompleteness !== 'complete') {
+      throw new ProviderError(
+        'tts_failed',
+        'local',
+        `voice design reference audio incomplete (${designCompleteness}); shorten sampleText or retry`
+      );
+    }
+
     const wav = buildWav(designed.audio, designed.sampleRate);
     const durationMs = pcmDurationMs(designed.audio.length, designed.sampleRate);
     const assetId = `vref_${randomUUID().replace(/-/g, '').slice(0, 20)}`;

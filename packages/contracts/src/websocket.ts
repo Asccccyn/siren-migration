@@ -171,6 +171,8 @@ export interface WsServerCapabilities {
   server_handoff: boolean;
   /** 支持带 attempt 的片段级播放回执 */
   segment_playback: boolean;
+  /** 复审 D02：服务端统一授予发言权后再指令客户端正式暂停播放，避免噪声/旁人先停播 */
+  server_floor_control?: boolean;
 }
 
 export type SegmentTerminalState = 'drainable' | 'failed' | 'discarded';
@@ -191,6 +193,8 @@ export type ServerWsMessage =
     }
   | { t: 'state'; state: CallLifecycle }
   | { t: 'input_opened'; input_id: string }
+  /** 复审 D02：服务端正式发言权控制指令（仅确认本人有效接话后才 pause 播放，消除旁人/脉冲误停播） */
+  | { t: 'floor'; action: 'pause' | 'resume'; input_id: string; reason?: string }
   | { t: 'input_state'; input_id: string; state: InputState; reason?: string }
   /** 当前草稿快照（替换语义）：revision 单调递增，旧 revision 一律丢弃 */
   | { t: 'draft'; input_id: string; revision: number; text: string }

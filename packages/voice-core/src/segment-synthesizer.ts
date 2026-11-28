@@ -37,6 +37,8 @@ export interface SegmentSynthesizerDeps {
   /** 本通话片段的合成入口：由宿主传入（内部走统一 TTS 调度与推理槽） */
   synthesize: (callId: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<void>) => Promise<void>;
   output: SirenConfig['realtime']['output'];
+  /** D07：活跃 pending/synthesizing 片段预算上限（从 stagedPieces 增量提升） */
+  maxPending: number;
   /** 已带 call_id 作用域的日志 */
   log: Logger;
   queue: CallOutputQueue;
@@ -153,10 +155,12 @@ export class SegmentSynthesizer {
       try {
         while (this.deps.isActive()) {
           const plan = this.deps.queue.nextWithWork();
+          plan?.promotePending(this.deps.maxPending);
           const segment = plan?.nextPending();
           if (!plan || !segment) return;
           while (this.deps.isActive() && !this.admissionAllowed()) await this.waitForBudget();
           if (!this.deps.isActive()) return;
+          if (plan.state === 'terminal' || segment.state !== 'pending') continue;
           await this.synthesizeSegment(plan, segment);
         }
       } catch (error) {
@@ -164,7 +168,9 @@ export class SegmentSynthesizer {
       } finally {
         this.pumping = false;
         // 等待预算期间可能又有新片段/新回复进入
-        if (this.deps.isActive() && this.deps.queue.nextWithWork()?.nextPending()) void this.pump();
+        const nextPlan = this.deps.queue.nextWithWork();
+        nextPlan?.promotePending(this.deps.maxPending);
+        if (this.deps.isActive() && nextPlan?.nextPending()) void this.pump();
       }
     })();
     this.pumpLoop = loop;
@@ -220,6 +226,7 @@ export class SegmentSynthesizer {
       this.markFailed(plan, segment, attemptId, framer, controller.signal.aborted, error);
     } finally {
       this.cancels.delete(segment.segmentId);
+      plan.promotePending(this.deps.maxPending);
       this.deps.port.onSegmentSettled(plan);
     }
   }

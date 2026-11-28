@@ -178,6 +178,8 @@ export interface VoiceDesignResult {
   description: string;
   /** provider 实现的模型 revision（写入档案 recipe） */
   modelRevision: string;
+  /** D14：设计参考音频的真实完整性（仅 complete 才可登记为可重建音色档案） */
+  completeness?: TtsCompleteness;
 }
 
 export interface VoiceEncodeRequest {

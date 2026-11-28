@@ -68,7 +68,11 @@ export class ResponsePlan {
   endAnnounced = false;
   /** 合成全部收口（已通知会话留档）：生成侧事实，与播放回执无关 */
   synthesisNotified = false;
+  /** 复审 D06：已向客户端宣告舍弃、正等模型流封口后再写入完整正文到 ledger */
+  ledgerSettled = false;
   readonly segments: OutputSegment[] = [];
+  /** 复审 D07：与模型读流解耦的有界待准入文本暂存队列（读流永不阻塞等播放/合成水位） */
+  readonly stagedPieces: Array<{ text: string; ttsScript: string; direction: string | null }> = [];
   private nextContentSequence = 1;
 
   constructor(readonly responseId: string) {}
@@ -78,6 +82,28 @@ export class ResponsePlan {
     const segment = this.makeSegment(sequence, text, kind, script);
     this.segments.push(segment);
     return segment;
+  }
+
+  /** D07：非阻塞入队待合成正文片段，按 maxPending 预算增量提升到 segments */
+  stageContent(piece: { text: string; ttsScript: string; direction: string | null }, maxPending: number): void {
+    if (this.state === 'terminal') return;
+    this.stagedPieces.push(piece);
+    this.promotePending(maxPending);
+  }
+
+  /** D07：当活跃 pending/synthesizing 片段低于 maxPending 时，把暂存文本逐段准入为 OutputSegment */
+  promotePending(maxPending: number): number {
+    if (this.state === 'terminal' || this.stagedPieces.length === 0) return 0;
+    const cap = Math.max(1, maxPending);
+    let active = this.segments.filter((segment) => segment.state === 'pending' || segment.state === 'synthesizing').length;
+    let promoted = 0;
+    while (active < cap && this.stagedPieces.length > 0) {
+      const next = this.stagedPieces.shift()!;
+      this.addSegment(next.text, 'content', { ttsScript: next.ttsScript, direction: next.direction });
+      active += 1;
+      promoted += 1;
+    }
+    return promoted;
   }
 
   /** filler 永远排在正文之前（sequence 0） */
@@ -123,9 +149,12 @@ export class ResponsePlan {
     if (this.state === 'open') this.state = 'closed';
   }
 
-  /** 该回复是否还有需要合成或仍在合成的片段 */
+  /** 该回复是否还有需要合成或仍在合成的片段（含暂存待准入片段） */
   get hasSynthesisWork(): boolean {
-    return this.state !== 'terminal' && this.segments.some((segment) => segment.state === 'pending' || segment.state === 'synthesizing');
+    return this.state !== 'terminal' && (
+      this.stagedPieces.length > 0 ||
+      this.segments.some((segment) => segment.state === 'pending' || segment.state === 'synthesizing')
+    );
   }
 
   /** 是否还有未结算的音频：待合成、合成中、或已下发但客户端尚未报告终态 */
@@ -135,7 +164,7 @@ export class ResponsePlan {
 
   /** 合成是否全部收口（不含播放回执） */
   get synthesisTerminal(): boolean {
-    return this.textClosed && this.segments.every((segment) => segment.state !== 'pending' && segment.state !== 'synthesizing');
+    return this.textClosed && this.stagedPieces.length === 0 && this.segments.every((segment) => segment.state !== 'pending' && segment.state !== 'synthesizing');
   }
 
   nextPending(): OutputSegment | undefined {
@@ -147,6 +176,7 @@ export class ResponsePlan {
   terminate(kind: 'discarded' | 'cancelled'): OutputSegment[] {
     this.state = 'terminal';
     this.termination = kind;
+    this.stagedPieces.length = 0;
     const toCancel: OutputSegment[] = [];
     for (const segment of this.segments) {
       if (segment.state === 'pending' || segment.state === 'synthesizing') {
@@ -162,7 +192,8 @@ export class ResponsePlan {
 
   /**
    * 合成与播放全部收口后的整条回复终态（未收口返回 null）：
-   * completed=每个片段都完整结束；partial_failed=有片段失败/被截断/模型流中断。
+   * 复审 D08：同时核对生成完整性与客户端真实播放终态——任一段 playback 为 failed/partial/unknown
+   * 均不得冒充 completed，必须按 partial_failed 收口。
    */
   settle(): ResponseTermination | null {
     if (this.state === 'terminal') return this.termination;
@@ -170,7 +201,12 @@ export class ResponsePlan {
     // 已下发音频的片段（含失败但前缀有效的）要等客户端的播放终态
     if (this.segments.some((segment) => segment.playback.attemptId !== null && !isTerminalPlayback(segment.playback.state))) return null;
     const bad = this.truncated || this.segments.some(
-      (segment) => segment.state === 'failed' || (segment.completeness !== null && segment.completeness !== 'complete')
+      (segment) =>
+        segment.state === 'failed'
+        || (segment.completeness !== null && segment.completeness !== 'complete')
+        || segment.playback.state === 'failed'
+        || segment.playback.state === 'partial'
+        || segment.playback.state === 'unknown'
     );
     this.state = 'terminal';
     this.termination = bad ? 'partial_failed' : 'completed';
@@ -222,9 +258,26 @@ export class CallOutputQueue {
     return this.plans.find((plan) => plan.responseId === responseId);
   }
 
-  /** 按 plan 顺序的第一个待合成片段所属回复 */
+  /** D08：单条回复归档并结算完毕后从活动队列释放整份全文计划 */
+  remove(responseId: string): boolean {
+    const idx = this.plans.findIndex((plan) => plan.responseId === responseId);
+    if (idx < 0) return false;
+    this.plans.splice(idx, 1);
+    return true;
+  }
+
+  /**
+   * 按 plan 顺序取第一个待合成片段所属回复。
+   * 复审 D05 顺序屏障：尚未封口（textClosed=false）的非终结队首回复 A 仍是音频顺序屏障——
+   * 即使 A 暂无新待合成段，也绝不跨过未封口的 A 去提前合成并下发 B（避免 A1 → B1 → A2 越序）。
+   */
   nextWithWork(): ResponsePlan | undefined {
-    return this.plans.find((plan) => plan.hasSynthesisWork);
+    for (const plan of this.plans) {
+      if (plan.state === 'terminal') continue;
+      if (plan.hasSynthesisWork) return plan;
+      if (!plan.textClosed) return undefined;
+    }
+    return undefined;
   }
 
   /** 是否没有任何待合成、合成中或未结算的音频（主动发言门禁的"输出为空"） */
@@ -237,9 +290,12 @@ export class CallOutputQueue {
     return this.plans.some((plan) => plan.segments.some((segment) => segment.sentSamples > 0));
   }
 
-  /** 最近一条仍有未播/未合成内容的回复（明确舍弃的默认目标） */
+  /**
+   * 复审 D06：明确舍弃定位当前队首（实际正在听/被暂停的那条未播完回复 A），
+   * 绝不反向选到后面新排队的 B。
+   */
   interruptedTarget(): ResponsePlan | null {
-    for (let i = this.plans.length - 1; i >= 0; i--) {
+    for (let i = 0; i < this.plans.length; i++) {
       const plan = this.plans[i]!;
       if (plan.state !== 'terminal' && plan.hasUnsettledAudio) return plan;
     }

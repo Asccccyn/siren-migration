@@ -21,6 +21,7 @@ export interface HttpCoreBridgeOptions {
 
 export class HttpCoreBridge implements CoreBridge {
   private readonly controllers = new Map<string, AbortController>();
+  private readonly turnCalls = new Map<string, string>();
 
   constructor(private readonly options: HttpCoreBridgeOptions) {}
 
@@ -30,6 +31,7 @@ export class HttpCoreBridge implements CoreBridge {
   ): AsyncGenerator<CoreDelta> {
     const controller = new AbortController();
     this.controllers.set(input.turnId, controller);
+    if (input.callId) this.turnCalls.set(input.turnId, input.callId);
     // F11：超时与主动取消共用 abort 信号，必须单独标记——
     // 超时静默 return 会把截断的回复当正常完成（success + 空/半截文本）
     let timedOut = false;
@@ -148,13 +150,29 @@ export class HttpCoreBridge implements CoreBridge {
         else await responseBody?.cancel().catch(() => undefined);
       } finally {
         reader?.releaseLock();
-        if (this.controllers.get(input.turnId) === controller) this.controllers.delete(input.turnId);
+        if (this.controllers.get(input.turnId) === controller) {
+          this.controllers.delete(input.turnId);
+          this.turnCalls.delete(input.turnId);
+        }
       }
     }
   }
 
   async cancel(turnId: string): Promise<void> {
+    const callId = this.turnCalls.get(turnId);
     this.controllers.get(turnId)?.abort();
     this.controllers.delete(turnId);
+    this.turnCalls.delete(turnId);
+    // D04：硬挂断不仅中止本地 HTTP 连接，还显式通知宿主 /v1/chat/stream/cancel 走权威通话结束定向取消
+    if (!callId) return;
+    await fetch(`${this.options.baseUrl.replace(/\/$/, '')}/v1/chat/stream/cancel`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(this.options.apiToken ? { authorization: `Bearer ${this.options.apiToken}` } : {})
+      },
+      body: JSON.stringify({ call_id: callId, turn_id: turnId, reason: 'call_hard_hangup' }),
+      signal: AbortSignal.timeout(2000)
+    }).catch(() => undefined);
   }
 }

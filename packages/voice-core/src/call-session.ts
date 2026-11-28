@@ -89,6 +89,8 @@ export class CallSession {
   private muted = false;
   private closing = false;
   private closed = false;
+  /** D16：输出端受阻（output='blocked'）时暂存待发开场的接通事件 ID，待输出可用且发言权允许后再开场 */
+  private pendingOpeningEventId: string | null = null;
 
   constructor(private readonly deps: CallSessionDeps) {
     this.log = deps.logger.child({ call_id: deps.callId, conversation_id: deps.conversationId });
@@ -131,7 +133,7 @@ export class CallSession {
       idleMs: deps.config.realtime.proactiveIdleMs,
       log: this.log,
       ledger: this.ledger,
-      canStart: () => !this.closed && !this.closing && !this.muted,
+      canStart: () => !this.closed && !this.closing && !this.muted && this.media.isOutputReady && !this.input.isOpen,
       start: (turnId, trigger, metrics) => {
         this.output.startResponse({ turnId, userText: '', trigger, metrics });
       },
@@ -224,6 +226,7 @@ export class CallSession {
       ledger: this.ledger,
       sendJson: (message) => this.downlink.sendJson(message),
       isEnded: () => this.closed || this.closing,
+      track: (work) => this.downlink.own(work),
       output: {
         interruptedTarget: () => this.output.interruptedTarget(),
         discardResponse: (responseId, reason) => this.output.discardResponse(responseId, reason),
@@ -231,29 +234,22 @@ export class CallSession {
       },
       onStateChanged: () => this.updateProactive(),
       onSpeechStarted: () => {
+        this.pendingOpeningEventId = null;
         this.cancelHangup('new_input'); // 她又开口了：取消模型挂断的 linger
         this.proactive.speechStarted(); // 用户先开口：取消尚未执行的机会，优先用户输入
       },
       onUserCommitted: () => {
+        this.pendingOpeningEventId = null;
         this.proactive.noteUserActivity();
         this.updateProactive();
       },
       ...(deps.speakerVerifier
         ? {
             verifySpeaker: deps.speakerVerifier,
-            onBystanderSpeech: () => {
-              const nowIso = new Date().toISOString();
-              const ttlS = deps.config.realtime.environment.ttlS;
-              this.eventSource.environment({
-                observation_id: `env_bystander_${Date.now().toString(36)}`,
-                analysis_id: 'oido-speaker-verify',
-                version: Date.now(),
-                window: { from: nowIso, to: nowIso },
-                events: [{ class: 'nearby_speech', at: nowIso, duration: 'short', uncertainty: 'medium' }],
-                coverage: { analyzed_s: 1, gaps: [] },
-                possibly_contaminated: false,
-                expires_at: new Date(Date.now() + ttlS * 1000).toISOString()
-              });
+            // D10：绝不再凭声纹拒绝捏造假 analysis_id / epoch version 的 EnvironmentObservation；
+            // 仅通知真实 EnvironmentObserver 提前把当前真实窗口提交给 O 做完整分析与污染计算。
+            onBystanderDetected: () => {
+              this.deps.environment?.triggerEarly('bystander_detected');
             }
           }
         : {})
@@ -271,11 +267,12 @@ export class CallSession {
         this.handleReady(message.protocol, message.capabilities);
         break;
       case 'capture': {
-        if (message.event === 'started' && this.guard.hasCapture && this.guard.currentCaptureId !== message.capture_id) {
-          // 更换采集实例（位置归零）：先隔离旧输入回合与环境窗口，防止单调位置冲突
-          this.input.onCaptureRestarted();
-          this.deps.environment?.setPaused(true);
-          this.deps.environment?.setPaused(this.muted);
+        if (message.event === 'started') {
+          if (this.guard.hasCapture && this.guard.currentCaptureId !== message.capture_id) {
+            // 更换采集实例（位置归零）：先隔离旧输入回合与环境窗口，防止单调位置冲突
+            this.input.onCaptureRestarted();
+          }
+          this.deps.environment?.setCaptureId(message.capture_id);
         }
         const endReason = this.media.onCapture(message);
         if (!endReason) break;
@@ -356,6 +353,9 @@ export class CallSession {
       this.proactive.destroy();
       this.input.endForShutdown();
       this.deps.environment?.shutdown();
+      if (this.deps.environment) {
+        this.downlink.own(this.deps.environment.settled());
+      }
       this.downlink.own(this.output.shutdown().then(() => this.ledger.flushCommitted()));
       this.stateMachine.forceEnded();
       this.deps.sessionsRepo?.markEnded(this.deps.callId, Date.now(), reason === 'media_failed' || reason === 'backpressure_overflow' ? 'error' : 'ended');
@@ -392,7 +392,7 @@ export class CallSession {
       t: 'ready',
       protocol: WS_PROTOCOL_VERSION,
       audio,
-      capabilities: { server_handoff: true, segment_playback: true },
+      capabilities: { server_handoff: true, segment_playback: true, server_floor_control: true },
       vad: {
         confirm_ms: vad.confirmMs,
         short_burst_ms: vad.shortBurstMs,
@@ -410,9 +410,21 @@ export class CallSession {
     if (status === 'confirmed') {
       if (this.stateMachine.is('idle')) this.stateMachine.transition('active');
       this.downlink.sendJson({ t: 'state', state: 'active' });
-      // 接通开场占用初始静默段的机会（没有宿主会话上下文的通话没有开场机会）；
-      // 事件先入队即返回，开场话轮由宿主队列调度
-      if (this.deps.conversationId) this.proactive.openCall(this.media.connectedEventId);
+      // D16：输出端真正就绪且当前发言权允许时才发起有声开场；若浏览器报告 output=blocked，
+      // 仅保留接通事实，待后续输出解锁（media_ready output=ready）且她尚未先开口时再开场。
+      if (this.deps.conversationId) {
+        if (this.media.isOutputReady && !this.input.isOpen && !this.muted) {
+          this.proactive.openCall(this.media.connectedEventId);
+        } else {
+          this.pendingOpeningEventId = this.media.connectedEventId;
+        }
+      }
+    } else if (status === 'updated' && this.media.isOutputReady && this.pendingOpeningEventId !== null) {
+      const eventId = this.pendingOpeningEventId;
+      this.pendingOpeningEventId = null;
+      if (this.deps.conversationId && !this.input.isOpen && !this.muted && !this.output.hasUnsettledAudio && this.stateMachine.is('active')) {
+        this.proactive.openCall(eventId);
+      }
     }
     this.updateProactive();
   }

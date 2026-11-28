@@ -71,8 +71,10 @@ export class OutputEngine {
   private readonly log: Logger;
   private readonly queue = new CallOutputQueue();
   private readonly readers = new Map<string, Reader>();
-  /** 各回复的延迟打点器（规范第 39 节口径：等待音与正文首音分开计） */
+  /** 各回复的延迟打点器（规范第 39 节口径：等待音与正文首音分开计；D08 单条结算后即释放） */
   private readonly metrics = new Map<string, LatencyTracker>();
+  /** D08：单条回复释放后仅保留有界未听摘要（最多 8 条），不保留整份 ResponsePlan 与全文 */
+  private readonly settledReports: CorePlaybackReport[] = [];
   private readonly style: VoiceStyle;
   private active = true;
   private readonly receipts: PlaybackReceipts;
@@ -93,6 +95,7 @@ export class OutputEngine {
       tts: deps.tts,
       synthesize: deps.synthesize,
       output: deps.realtime.output,
+      maxPending: deps.realtime.segments.maxPending,
       log: this.log,
       queue: this.queue,
       isActive: () => this.active,
@@ -160,25 +163,42 @@ export class OutputEngine {
   /** 本通话此前回复的"已生成 vs 已播"事实（片段粒度），随下一次用户话轮上报宿主 */
   playbackReports(limit = 5): CorePlaybackReport[] {
     const out: CorePlaybackReport[] = [];
-    for (const plan of [...this.queue.all()].reverse().slice(0, limit)) {
-      const discarded = plan.termination === 'discarded';
-      const summary = plan.unheardSummary();
-      if (!discarded && summary.drained === summary.total && summary.unplayedFrom === null && summary.partial === null) continue;
-      const partialSegment = plan.segments.find(
-        (segment) => segment.playback.state === 'partial' || (segment.playback.state === 'sent' && segment.playback.playedSamples > 0)
-      );
-      out.push({
-        responseId: plan.responseId,
-        segmentsTotal: summary.total,
-        segmentsDrained: summary.drained,
-        ...(partialSegment
-          ? { partial: { sequence: partialSegment.sequence, playedSamples: partialSegment.playback.playedSamples, totalSamples: partialSegment.totalSamples } }
-          : {}),
-        unplayedFrom: summary.unplayedFrom,
-        discarded
-      });
+    const seen = new Set<string>();
+    for (const plan of [...this.queue.all()].reverse()) {
+      const report = this.buildPlaybackReport(plan);
+      if (report && !seen.has(report.responseId)) {
+        seen.add(report.responseId);
+        out.push(report);
+        if (out.length >= limit) return out;
+      }
+    }
+    for (let i = this.settledReports.length - 1; i >= 0 && out.length < limit; i--) {
+      const report = this.settledReports[i]!;
+      if (!seen.has(report.responseId)) {
+        seen.add(report.responseId);
+        out.push(report);
+      }
     }
     return out;
+  }
+
+  private buildPlaybackReport(plan: ResponsePlan): CorePlaybackReport | null {
+    const discarded = plan.termination === 'discarded';
+    const summary = plan.unheardSummary();
+    if (!discarded && summary.drained === summary.total && summary.unplayedFrom === null && summary.partial === null) return null;
+    const partialSegment = plan.segments.find(
+      (segment) => segment.playback.state === 'partial' || (segment.playback.state === 'sent' && segment.playback.playedSamples > 0)
+    );
+    return {
+      responseId: plan.responseId,
+      segmentsTotal: summary.total,
+      segmentsDrained: summary.drained,
+      ...(partialSegment
+        ? { partial: { sequence: partialSegment.sequence, playedSamples: partialSegment.playback.playedSamples, totalSamples: partialSegment.totalSamples } }
+        : {}),
+      unplayedFrom: summary.unplayedFrom,
+      discarded
+    };
   }
 
   segmentPlaybackFacts(): CallSegmentPlayback[] {
@@ -228,13 +248,14 @@ export class OutputEngine {
         if (cancelled()) return;
         params.metrics.mark('llm_first_token');
         received += deltaText;
+        plan.text = received;
         for (const sentence of splitter.push(deltaText)) {
-          await this.addContentSegment(plan, turnId, sentence, params.metrics);
+          this.addContentSegment(plan, sentence, params.metrics);
         }
       });
       if (cancelled()) return;
       const rest = splitter.flush();
-      if (rest) await this.addContentSegment(plan, turnId, rest, params.metrics);
+      if (rest) this.addContentSegment(plan, rest, params.metrics);
       // 模型文字结束不取消等待音：等待音要盖的是之后的首音延迟，由正文首音取消
       plan.close(received);
       this.deps.port.onModelState('finalizing', turnId);
@@ -256,7 +277,12 @@ export class OutputEngine {
       if (!plan.textClosed && received && !plan.text) plan.text = received;
       this.readers.delete(turnId);
       if (this.readers.size === 0) this.deps.port.onModelState('idle');
-      this.settlePlan(plan);
+      if (plan.termination === 'discarded' && !plan.ledgerSettled) {
+        // D06：音频早已被用户明确舍弃，但现在模型完整正文才真正封口——此时落账保证 assistant_text 完整非空
+        this.finalizeDiscardedLedger(plan);
+      } else {
+        this.settlePlan(plan);
+      }
       this.synth.requestPump();
     }
   }
@@ -287,23 +313,23 @@ export class OutputEngine {
     }
   }
 
-  private async addContentSegment(plan: ResponsePlan, turnId: string, text: string, metrics: LatencyTracker): Promise<void> {
+  /**
+   * 复审 D07：把读取 E 模型流与合成准入彻底解耦——永远非阻塞地把切好的短句放入有界待准入队列，
+   * 绝不在 HTTP reader 里 await 播放/合成水位，避免长答暂停拖超时或悬挂 reader。
+   */
+  private addContentSegment(plan: ResponsePlan, text: string, metrics: LatencyTracker): void {
+    if (!this.active || plan.state === 'terminal') return;
     const limit = Math.max(1, this.deps.realtime.output.segmentMaxInputChars);
     // 超出单段最大输入字符上限时安全拆分（不静默丢弃正文）
     const pieces = text.length > limit ? splitOverlongSegment(text, limit) : [text];
     for (const piece of pieces) {
-      // 有界：待合成片段积压到上限时才暂停读流（正常回复远达不到，这是资源边界不是播放背压）
-      while (this.active && plan.state !== 'terminal' && plan.segments.filter((segment) => segment.state === 'pending' || segment.state === 'synthesizing').length >= this.deps.realtime.segments.maxPending) {
-        await this.synth.waitForBudget();
-      }
-      if (!this.active || plan.state === 'terminal') return;
+      if (!this.active) return;
       const script = normalizeTtsScript(piece);
       if (script.ttsScript.length === 0) {
-        // 整段都是动作/控制标签：不朗读，不进合成
         this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: piece.length });
         continue;
       }
-      plan.addSegment(piece, 'content', { ttsScript: script.ttsScript, direction: script.direction });
+      plan.stageContent({ text: piece, ttsScript: script.ttsScript, direction: script.direction }, this.deps.realtime.segments.maxPending);
       if (script.unknownTags.length > 0) {
         this.log.info('tts_tags_unsupported', { response_id: plan.responseId, tags: script.unknownTags.length });
       }
@@ -341,6 +367,7 @@ export class OutputEngine {
     }
     this.fillerGate.cancel(responseId);
     this.synth.wakeBudget();
+    this.synth.requestPump();
     plan.endAnnounced = true;
     this.deps.port.sendJson({ t: 'output_discarded', response_id: responseId, reason });
     this.deps.port.sendJson({
@@ -350,11 +377,21 @@ export class OutputEngine {
       unplayed_segments: plan.segments.filter((segment) => segment.playback.state !== 'drained').length
     });
     this.log.info('output_discarded', { response_id: responseId, reason, segments: plan.segments.length });
-    this.notifySynthesized(plan);
     this.deps.port.onQueueMaybeEmpty();
-    this.deps.port.onResponseSettled?.(plan);
-    this.metrics.delete(responseId);
+    // D06：如果模型流已封口（或已无活动 reader），立即落账释放；若模型流仍在读字，
+    // 等 readModelStream 读完完整正文再落账，绝不把空 plan.text 写成最终助手回复！
+    if (plan.textClosed || !this.readers.has(responseId)) {
+      this.finalizeDiscardedLedger(plan);
+    }
     return plan;
+  }
+
+  private finalizeDiscardedLedger(plan: ResponsePlan): void {
+    if (plan.ledgerSettled) return;
+    plan.ledgerSettled = true;
+    this.notifySynthesized(plan);
+    this.deps.port.onResponseSettled?.(plan);
+    this.releaseSettledPlan(plan);
   }
 
   /** 通话终结：取消本电话的模型执行与排队/运行中的合成（取消传入 provider），等实际退出 */
@@ -376,12 +413,13 @@ export class OutputEngine {
     // 合成与音频保存必须等到真正退出（推理槽在那之前不释放）
     await this.synth.settled();
     // 通话终结时仍未收口的回复：把它们的终态交给会话（已提交的话轮要落库，不能随连接消失）
-    for (const plan of this.queue.all()) {
+    for (const plan of [...this.queue.all()]) {
       // 通话终结：已下发的音频（哪怕只合成了一部分）照常留档
       plan.textClosed = plan.textClosed || plan.state === 'terminal';
       this.notifySynthesized(plan);
-      if (plan.endAnnounced) continue;
+      if (plan.ledgerSettled) continue;
       plan.endAnnounced = true;
+      plan.ledgerSettled = true;
       this.deps.port.onResponseSettled?.(plan);
     }
   }
@@ -400,6 +438,7 @@ export class OutputEngine {
     const termination = plan.settle();
     if (termination === null) return;
     plan.endAnnounced = true;
+    plan.ledgerSettled = true;
     this.deps.port.sendJson({
       t: 'output_end',
       response_id: plan.responseId,
@@ -408,6 +447,18 @@ export class OutputEngine {
     });
     this.deps.port.onQueueMaybeEmpty();
     this.deps.port.onResponseSettled?.(plan);
+    this.releaseSettledPlan(plan);
+  }
+
+  /** D08：单条回复归档并结算完毕后释放整份全文计划与 metrics，仅保留有界未听摘要 */
+  private releaseSettledPlan(plan: ResponsePlan): void {
+    const report = this.buildPlaybackReport(plan);
+    if (report) {
+      this.settledReports.push(report);
+      if (this.settledReports.length > 8) this.settledReports.shift();
+    }
+    this.queue.remove(plan.responseId);
+    this.metrics.delete(plan.responseId);
   }
 }
 

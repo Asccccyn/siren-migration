@@ -1,10 +1,10 @@
 /**
- * oído 环境观察适配器（S → O）：
- * - S 负责来源窗口与生命周期，O 负责唯一音频分析（profile="environment"）；
- * - 窗口 16k mono PCM16 打包为 WAV 经 /v1/audio:ingest 提交到 O 的 siren 命名空间，
- *   再调 POST /v1/analyses（profile="environment"）取得信号级检测结果；
- * - 挂断/静音触发 signal.abort 时，向 O 发起 /v1/analyses/{id}/cancel，确保取消传到 O；
- * - 失败/超时/503 上抛给 EnvironmentObserver，由它如实记为覆盖缺口，绝不阻塞主通话。
+ * oído 环境观察适配器（S → O，复审 D12 加固）：
+ * - 窗口 16k mono PCM16 以 retention=temporary 经 /v1/audio:ingest 写入 O 的 siren 短期资产；
+ * - POST /v1/analyses 携带稳定 idempotency_key 与按 (callId, captureId) 隔离的 scope_key；
+ * - 挂断/静音触发 signal.abort 时，即使尚未收到 analysis_id，也立即调用 /v1/analyses:cancel-by-key
+ *   （带 purge_temporary=true）贯穿 O 真实任务并清理临时原音与解码变体，且等待清理完成；
+ * - 正常消费完结果（或异常/超时）后，在 finally 立即删除该临时音频资产，绝不留下长期原音或变体。
  */
 import { buildWav } from '@siren/audio';
 import type { EnvironmentAnalysisEvent, EnvironmentAnalysisResult, EnvironmentAnalyzer } from './environment-observer.ts';
@@ -19,6 +19,10 @@ export interface OidoEnvironmentAdapterConfig {
   /** HTTP 总超时（ms），默认 8000 */
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+}
+
+interface OidoIngestResponse {
+  audio_id?: string;
 }
 
 interface OidoEnvironmentResponse {
@@ -36,7 +40,7 @@ interface OidoEnvironmentResponse {
 }
 
 function sanitizeIdPart(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'call';
+  return raw.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'call';
 }
 
 export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig): EnvironmentAnalyzer {
@@ -48,38 +52,94 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
 
   return async ({ pcm, meta }, signal): Promise<EnvironmentAnalysisResult> => {
     signal.throwIfAborted();
-    const audioRef = `${principal}:env_${sanitizeIdPart(meta.callId)}_${meta.windowIndex}`;
+    const callPart = sanitizeIdPart(meta.callId);
+    const capPart = sanitizeIdPart(meta.captureId ?? 'cap0');
+    const audioRef = `${principal}:env_${callPart}_${capPart}_${meta.windowIndex}`;
+    const idempotencyKey = `env:${callPart}:${capPart}:${meta.windowIndex}`;
+    const scopeKey = `call:${callPart}:cap:${capPart}`;
     const wav = buildWav(pcm, 16000);
     const mergedSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
 
-    const ingestRes = await doFetch(`${baseUrl}/v1/audio:ingest`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${cfg.token}`,
-        'x-oido-audio-ref': audioRef,
-        'x-oido-mime': 'audio/wav',
-        'content-type': 'audio/wav'
-      },
-      body: new Uint8Array(wav),
-      signal: mergedSignal
-    });
-    if (!ingestRes.ok) {
-      throw new Error(`oido ingest failed (${ingestRes.status})`);
-    }
-    signal.throwIfAborted();
-
+    let ingestedAudioId: string | null = null;
     let createdAnalysisId: string | null = null;
-    const cancelOnAbort = (): void => {
-      if (!createdAnalysisId) return;
-      void doFetch(`${baseUrl}/v1/analyses/${encodeURIComponent(createdAnalysisId)}/cancel`, {
-        method: 'POST',
+    let cancelPromise: Promise<void> | null = null;
+
+    const cancelAndPurge = (): Promise<void> => {
+      if (cancelPromise) return cancelPromise;
+      cancelPromise = (async () => {
+        // 即使尚未拿到 analysis_id，也可凭稳定 idempotency_key + audio_ref 原子取消 O 排队/在途任务并删临时资产
+        const byKeyRes = await doFetch(`${baseUrl}/v1/analyses:cancel-by-key`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${cfg.token}`,
+            'content-type': 'application/json'
+          },
+          body: JSON.stringify({
+            idempotency_key: idempotencyKey,
+            scope_key: scopeKey,
+            audio_ref: audioRef,
+            purge_temporary: true
+          }),
+          signal: AbortSignal.timeout(2500)
+        }).catch(() => null);
+        // 兼容旧 O 路由（无 cancel-by-key 时退回 analysis_id cancel + delete audio）
+        if (!byKeyRes || byKeyRes.status === 404) {
+          if (createdAnalysisId) {
+            await doFetch(`${baseUrl}/v1/analyses/${encodeURIComponent(createdAnalysisId)}/cancel`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${cfg.token}` },
+              signal: AbortSignal.timeout(2000)
+            }).catch(() => undefined);
+          }
+          if (ingestedAudioId) {
+            await doFetch(`${baseUrl}/v1/audio/${encodeURIComponent(ingestedAudioId)}`, {
+              method: 'DELETE',
+              headers: { authorization: `Bearer ${cfg.token}` },
+              signal: AbortSignal.timeout(2000)
+            }).catch(() => undefined);
+          }
+        }
+      })();
+      return cancelPromise;
+    };
+
+    const deleteTempAudio = async (): Promise<void> => {
+      if (!ingestedAudioId) return;
+      await doFetch(`${baseUrl}/v1/audio/${encodeURIComponent(ingestedAudioId)}`, {
+        method: 'DELETE',
         headers: { authorization: `Bearer ${cfg.token}` },
         signal: AbortSignal.timeout(2000)
       }).catch(() => undefined);
     };
-    signal.addEventListener('abort', cancelOnAbort, { once: true });
+
+    const onAbort = (): void => {
+      void cancelAndPurge();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
 
     try {
+      const ingestRes = await doFetch(`${baseUrl}/v1/audio:ingest`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${cfg.token}`,
+          'x-oido-audio-ref': audioRef,
+          'x-oido-mime': 'audio/wav',
+          'x-oido-retention': 'temporary',
+          'content-type': 'audio/wav'
+        },
+        body: new Uint8Array(wav),
+        signal: mergedSignal
+      });
+      if (!ingestRes.ok) {
+        throw new Error(`oido ingest failed (${ingestRes.status})`);
+      }
+      const ingestBody = (await ingestRes.json().catch(() => ({}))) as OidoIngestResponse;
+      ingestedAudioId = typeof ingestBody.audio_id === 'string' ? ingestBody.audio_id : null;
+      if (signal.aborted) {
+        await cancelAndPurge();
+        throw new Error('environment analysis aborted');
+      }
+
       const analyzeRes = await doFetch(`${baseUrl}/v1/analyses`, {
         method: 'POST',
         headers: {
@@ -89,7 +149,8 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
         body: JSON.stringify({
           audio_ref: audioRef,
           profile: 'environment',
-          idempotency_key: `env:${meta.callId}:${meta.windowIndex}`,
+          idempotency_key: idempotencyKey,
+          scope_key: scopeKey,
           wait_ms: waitMs
         }),
         signal: mergedSignal
@@ -100,12 +161,11 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
       const body = (await analyzeRes.json()) as OidoEnvironmentResponse;
       createdAnalysisId = typeof body.analysis_id === 'string' ? body.analysis_id : null;
       if (signal.aborted) {
-        cancelOnAbort();
+        await cancelAndPurge();
         throw new Error('environment analysis aborted');
       }
       if (!createdAnalysisId || body.state !== 'ready' || !body.environment) {
-        // 到限未完成：主动取消尚未完成的后台任务，本窗口如实记覆盖缺口，不拖住主通话
-        cancelOnAbort();
+        await cancelAndPurge();
         throw new Error(`oido environment analysis not ready (${body.state ?? 'unknown'})`);
       }
       const rawEvents = Array.isArray(body.environment.events) ? body.environment.events : [];
@@ -124,9 +184,18 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
           uncertainty
         });
       }
+      // 正常消费完结果：立即删除短期环境资产与解码变体，绝不落成长期资产
+      await deleteTempAudio();
       return { analysisId: createdAnalysisId, events };
+    } catch (error) {
+      if (signal.aborted || mergedSignal.aborted) {
+        await cancelAndPurge();
+      } else {
+        await deleteTempAudio();
+      }
+      throw error;
     } finally {
-      signal.removeEventListener('abort', cancelOnAbort);
+      signal.removeEventListener('abort', onAbort);
     }
   };
 }

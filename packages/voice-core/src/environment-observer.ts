@@ -29,6 +29,7 @@ export interface EnvironmentAnalysisResult {
 export interface EnvironmentWindowMeta {
   callId: string;
   conversationId: string | null;
+  captureId?: string;
   windowIndex: number;
   from: string;
   to: string;
@@ -76,6 +77,7 @@ export class EnvironmentObserver {
   /** 轻量显著变化检测的噪声底（RMS，指数平滑） */
   private noiseFloor = 0;
   private position = 0;
+  private captureId = 'cap0';
 
   constructor(private readonly deps: EnvironmentObserverDeps) {
     this.log = deps.logger.child({ component: 'environment', call_id: deps.callId });
@@ -83,6 +85,26 @@ export class EnvironmentObserver {
 
   get available(): boolean {
     return this.deps.analyze !== null;
+  }
+
+  /** D10/D12：绑定当前采集代次，确保同通电话按 (callId, captureId) 隔离 O 任务并统一观察版本号 */
+  setCaptureId(captureId: string): void {
+    if (!captureId || captureId === this.captureId) return;
+    this.captureId = captureId;
+    this.generation += 1;
+    this.inflightAbort?.abort();
+    this.inflightAbort = null;
+    this.playbackIntervals = [];
+    this.playbackFrom = null;
+    this.discardWindow('capture_restarted');
+  }
+
+  /** D10：当声纹核验拒绝旁人声时，若已有足够窗口音频则提前触发一次真实 O 环境分析（绝不伪造假观察） */
+  triggerEarly(reason: string): void {
+    if (this.closed || this.paused || this.inflight || !this.available) return;
+    const durSamples = (this.window.endPosition ?? 0) - (this.window.startPosition ?? 0);
+    if (durSamples < this.samplesFor(800)) return;
+    void this.submit(Date.now(), reason);
   }
 
   /** 上行帧到达（通话期间持续调用） */
@@ -178,7 +200,20 @@ export class EnvironmentObserver {
     let run: Promise<void> = Promise.resolve();
     run = (async () => {
       try {
-        const result = await this.deps.analyze!({ pcm, meta: { callId: this.deps.callId, conversationId: this.deps.conversationId, windowIndex, from, to } }, controller.signal);
+        const result = await this.deps.analyze!(
+          {
+            pcm,
+            meta: {
+              callId: this.deps.callId,
+              conversationId: this.deps.conversationId,
+              captureId: this.captureId,
+              windowIndex,
+              from,
+              to
+            }
+          },
+          controller.signal
+        );
         if (generation !== this.generation || this.closed) return; // 迟到结果：不进入已结束的通话
         this.publish(result, { from, to }, pcm.length >> 1, contamination);
       } catch (error) {

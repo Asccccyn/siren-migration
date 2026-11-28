@@ -3,6 +3,7 @@
  * 禁止 MCP、REST 各自实现一套语音逻辑。
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { pcmDurationMs } from '@siren/audio';
 import type {
   AsrProvider,
   AudioFormat,
@@ -11,6 +12,7 @@ import type {
   SirenEmotion,
   TranscriptResult,
   TtsAudioResult,
+  TtsCompleteness,
   TtsRequest,
   VoiceAssetRecord,
   VoiceAssetWithUrl,
@@ -29,6 +31,7 @@ import type { SirenConfig } from './config.ts';
 import { parseEmotion, resolveStyle } from './emotion.ts';
 import type { VoiceProfileRegistry } from './voice-profile.ts';
 import { assertTtsProfileCompatible } from './voice-profile.ts';
+import { SentenceSplitter } from './sentence-splitter.ts';
 import type { TtsScheduler } from './tts-scheduler.ts';
 import { buildAssetMeta, buildObjectKey, contentTypeFor, metaObjectKey, normalizeContainer } from './asset-keys.ts';
 
@@ -415,11 +418,44 @@ export class VoiceService {
   // -------------------------------------------------------------------------
 
   /**
-   * 语音条的整段合成：经统一调度进入推理槽，与通话片段共用同一份容量（来源 voice_message——
-   * 通话中待合成片段优先，已启动的语音条照常完成）。排队/推理超时与取消按调度器的如实结果上抛。
+   * 语音条合成（复审 D14）：经统一调度进入推理槽，与通话片段共用同一份容量。
+   * 本地 TTS 长语音条复用有限分段（每段 <= segmentMaxInputChars）逐段进槽，
+   * 允许活动通话片段在段间优先抢占且避免整条撞上本地模型帧上限；绝不跨 provider 回退。
    */
-  private synthesizeSpeech(request: TtsRequest, signal?: AbortSignal): Promise<TtsAudioResult> {
-    return this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) => this.deps.asyncTts.synthesize(request, runSignal));
+  private async synthesizeSpeech(request: TtsRequest, signal?: AbortSignal): Promise<TtsAudioResult> {
+    const raw = (request.ttsScript ?? request.text).trim();
+    const maxChars = Math.max(1, this.deps.config.realtime.output.segmentMaxInputChars);
+    if (this.deps.asyncTtsName !== 'local' || raw.length <= maxChars) {
+      return this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) => this.deps.asyncTts.synthesize(request, runSignal));
+    }
+    const pieces = segmentLongSpeechText(raw, this.deps.config.realtime.segments.softChars, maxChars);
+    if (pieces.length <= 1) {
+      return this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) => this.deps.asyncTts.synthesize(request, runSignal));
+    }
+    const buffers: Buffer[] = [];
+    let sampleRate = request.sampleRate ?? 24000;
+    let format: AudioFormat = 'pcm';
+    let completeness: TtsCompleteness = 'complete';
+    for (const piece of pieces) {
+      signal?.throwIfAborted();
+      const part = await this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) =>
+        this.deps.asyncTts.synthesize({ ...request, text: piece, ttsScript: piece }, runSignal)
+      );
+      if (part.audio.length > 0) buffers.push(part.audio);
+      sampleRate = part.sampleRate;
+      format = part.format;
+      const c = part.completeness ?? 'unconfirmed';
+      if (c === 'truncated') completeness = 'truncated';
+      else if (c === 'unconfirmed' && completeness === 'complete') completeness = 'unconfirmed';
+    }
+    const audio = Buffer.concat(buffers);
+    return {
+      audio,
+      format,
+      sampleRate,
+      durationMs: format === 'pcm' ? pcmDurationMs(audio.length, sampleRate) : Math.round((audio.length / 16000) * 1000),
+      completeness
+    };
   }
 
   protected resolveProfile(voiceProfileId?: string): VoiceProfile {
@@ -434,5 +470,29 @@ export class VoiceService {
     const audioUrl = await this.deps.store.signedUrl(record.objectKey, this.deps.config.signedUrlTtlS);
     return { ...record, audioUrl };
   }
+}
+
+function segmentLongSpeechText(text: string, softChars: number, maxChars: number): string[] {
+  const splitter = new SentenceSplitter({ softChars: Math.min(softChars, maxChars), maxChars });
+  const sentences = [...splitter.push(text), splitter.flush()].filter(Boolean);
+  const out: string[] = [];
+  for (const s of sentences) {
+    let rest = s.trim();
+    while (rest.length > maxChars) {
+      let cut = maxChars;
+      const win = rest.slice(0, maxChars);
+      for (let i = win.length - 1; i >= Math.floor(maxChars / 3); i--) {
+        if ('。！？；，、：,.!?;: \n'.includes(win[i]!)) {
+          cut = i + 1;
+          break;
+        }
+      }
+      const chunk = rest.slice(0, cut).trim();
+      if (chunk) out.push(chunk);
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+  }
+  return out;
 }
 
