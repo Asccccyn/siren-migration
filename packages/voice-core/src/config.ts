@@ -53,16 +53,21 @@ export interface SirenConfig {
     voiceId: string;
     httpTimeoutMs: number;
   };
-  /** 腾讯云实时语音识别（候选 ASR provider；与火山凭据互不相通） */
+  /** 腾讯云语音识别（默认 ASR provider，含实时 WS v2 与极速版文件转写；与火山凭据互不相通） */
   tencent: {
     appId: string;
     secretId: string;
     secretKey: string;
     wsUrl: string;
+    /** 录音文件识别极速版（普通语音条）地址 */
+    batchUrl: string;
     /** 热词表 id（腾讯控制台创建）；为空=不使用表级热词 */
     hotwordId: string;
     engineModelType: string;
+    /** 语音条文件转写引擎型号；缺省复用 engineModelType */
+    batchEngineType: string;
     connectTimeoutMs: number;
+    httpTimeoutMs: number;
   };
   elevenlabs: {
     apiKey: string;
@@ -140,8 +145,10 @@ export interface SirenConfig {
       /** 语义判定不可用时的界面状态（如实显示退化） */
       degraded: boolean;
     };
-    /** 文本分段：软目标/硬上限（字符）、待合成片段积压上限 */
-    segments: { softChars: number; maxChars: number; maxPending: number };
+    /** 文本分段：软目标/硬上限（字符）、待合成片段积压上限、全通话暂存字符总预算（R12） */
+    segments: { softChars: number; maxChars: number; maxPending: number; maxStagedChars: number };
+    /** 前台发言权模式：pause=普通开口暂停续播（默认复审基线）；duck=普通开口平滑降音续播 */
+    floorMode: 'pause' | 'duck';
     /** 输出预算：单段最大音频、客户端未播 PCM 高/低水位、单段最大输入字符（ms / 字符） */
     output: { segmentMaxAudioMs: number; pcmHighWaterMs: number; pcmLowWaterMs: number; segmentMaxInputChars: number };
     /** TTS 调度：排队等待期限、推理执行期限（ms；分别计量） */
@@ -244,7 +251,7 @@ function resolvePaths(env: EnvSource, cwd: string, dataDir: string) {
 function resolveProviderSections(env: EnvSource) {
   return {
     providers: {
-      asr: env.ASR_PROVIDER ?? 'volc',
+      asr: env.ASR_PROVIDER?.trim() || 'tencent',
       asrBatch: env.ASR_BATCH_PROVIDER?.trim() || null,
       asyncTts: env.ASYNC_TTS_PROVIDER ?? 'volc',
       realtimeTts: env.REALTIME_TTS_PROVIDER ?? 'volc'
@@ -276,10 +283,13 @@ function resolveProviderSections(env: EnvSource) {
       secretId: (env.TENCENT_ASR_SECRET_ID ?? '').trim(),
       secretKey: (env.TENCENT_ASR_SECRET_KEY ?? '').trim(),
       wsUrl: env.TENCENT_ASR_WS_URL ?? 'wss://asr.cloud.tencent.com/asr/v2',
+      batchUrl: env.TENCENT_ASR_BATCH_URL ?? 'https://asr.cloud.tencent.com/asr/flash/v1',
       hotwordId: (env.TENCENT_ASR_HOTWORD_ID ?? '').trim(),
       // 16k_zh=中文普通话 16k 引擎模型（实时语音识别）
-      engineModelType: env.TENCENT_ASR_ENGINE_MODEL ?? '16k_zh',
-      connectTimeoutMs: num(env, 'TENCENT_ASR_CONNECT_TIMEOUT_MS', 5000)
+      engineModelType: (env.TENCENT_ASR_ENGINE_MODEL ?? '16k_zh').trim() || '16k_zh',
+      batchEngineType: (env.TENCENT_ASR_BATCH_ENGINE_MODEL ?? env.TENCENT_ASR_ENGINE_MODEL ?? '16k_zh').trim() || '16k_zh',
+      connectTimeoutMs: num(env, 'TENCENT_ASR_CONNECT_TIMEOUT_MS', 5000),
+      httpTimeoutMs: num(env, 'TENCENT_ASR_HTTP_TIMEOUT_MS', 30000)
     },
     elevenlabs: {
       apiKey: env.ELEVENLABS_API_KEY ?? '',
@@ -367,8 +377,10 @@ function resolveRealtimeTunables(env: EnvSource) {
       segments: {
         softChars: num(env, 'SEGMENT_SOFT_CHARS', 40),
         maxChars: num(env, 'SEGMENT_MAX_CHARS', 120),
-        maxPending: num(env, 'SEGMENT_MAX_PENDING', 60)
+        maxPending: num(env, 'SEGMENT_MAX_PENDING', 60),
+        maxStagedChars: Math.max(4000, num(env, 'SEGMENT_MAX_STAGED_CHARS', 120_000))
       },
+      floorMode: ((env.FLOOR_MODE ?? 'pause').trim().toLowerCase() === 'duck' ? 'duck' : 'pause') as 'pause' | 'duck',
       output: {
         segmentMaxAudioMs: num(env, 'SEGMENT_MAX_AUDIO_MS', 30000),
         pcmHighWaterMs: num(env, 'PCM_HIGH_WATER_MS', 15000),
@@ -460,7 +472,9 @@ export function assertProductionReadiness(config: SirenConfig): ProductionReadin
   if (config.coreBridge === 'mock') {
     mock.push('SIREN_CORE_BRIDGE=mock 不允许出现在生产环境（设置 SIREN_CORE_BRIDGE=http + CORE_BASE_URL）');
   }
-  if (config.providers.asr === 'mock') mock.push('ASR_PROVIDER=mock 不允许出现在生产环境');
+  if (config.providers.asr === 'mock' || config.providers.asrBatch === 'mock') {
+    mock.push('ASR_PROVIDER=mock / ASR_BATCH_PROVIDER=mock 不允许出现在生产环境');
+  }
   if (config.providers.asyncTts === 'mock' || config.providers.realtimeTts === 'mock') {
     mock.push('TTS provider=mock 不允许出现在生产环境');
   }
@@ -497,9 +511,13 @@ export function localTtsConfigurationIssues(config: SirenConfig): string[] {
   return issues;
 }
 
-/** 腾讯 ASR 配置校验（选了 tencent 才检查；缺项明确报出，不静默换 provider）。 */
+/** 腾讯 ASR 配置校验（实时或语音条批量任一选用 tencent 即检查；缺项明确报出，绝不静默换 provider）。 */
 export function tencentAsrConfigurationIssues(config: SirenConfig): string[] {
-  if (config.providers.asr !== 'tencent') return [];
+  const usesTencent =
+    config.providers.asr === 'tencent' ||
+    config.providers.asrBatch === 'tencent' ||
+    (config.providers.asrBatch === null && config.providers.asr === 'tencent');
+  if (!usesTencent) return [];
   const issues: string[] = [];
   if (!config.tencent.appId) issues.push('TENCENT_ASR_APP_ID 未配置');
   if (!config.tencent.secretId) issues.push('TENCENT_ASR_SECRET_ID 未配置');

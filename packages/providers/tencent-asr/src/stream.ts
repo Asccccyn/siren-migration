@@ -85,6 +85,12 @@ export class TencentStreamAsrProvider implements StreamAsrProvider {
       });
       ws.once('error', (error) => reject(new ProviderError('provider_unavailable', 'tencent-asr', 'tencent asr websocket connect failed', error)));
     });
+    this.logger?.info('tencent_asr_session_opened', {
+      voice_id: voiceId,
+      engine_model_type: this.config.engineModelType,
+      has_hotwords: Boolean(options.hotwords && options.hotwords.length > 0),
+      has_hotword_id: Boolean(this.config.hotwordId)
+    });
     return new TencentAsrSession(socket, this.config, voiceId, options, handlers, this.logger);
   }
 }
@@ -164,10 +170,13 @@ class TencentAsrSession implements AsrStream {
 
   end(): Promise<TranscriptResult> {
     if (this.ended) return Promise.resolve(this.buildResult('final'));
+    if (this.aborted || this.socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr socket is not open'));
+    }
     this.ended = true;
     this.disarmKeepAlive();
-    this.flushRemainder();
     try {
+      this.flushRemainder();
       this.socket.send(JSON.stringify({ type: 'end' }));
     } catch (error) {
       return Promise.reject(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr end signal failed', error));

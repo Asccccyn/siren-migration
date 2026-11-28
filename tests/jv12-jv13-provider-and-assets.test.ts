@@ -33,7 +33,7 @@ describe('JV-12 批量兜底透传取消（真实 buildProviders + 本地 HTTP �
     });
     await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', r));
     const port = (upstream.address() as { port: number }).port;
-    const cfg = testConfig({});
+    const cfg = testConfig({ ASR_PROVIDER: 'mock' });
     (cfg as unknown as { providers: Record<string, unknown> }).providers.tts = 'volc';
     // 双件套（appId+accessToken、无 apiKey）→ realtime 批量兜底 = 真实 VolcBatchTtsProvider
     const volc = (cfg as unknown as { volc: Record<string, unknown> }).volc;

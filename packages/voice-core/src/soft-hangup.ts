@@ -35,14 +35,24 @@ export class SoftHangup {
   /**
    * 应播内容真实收口后才开始 linger。返回本次启动计时所用的意图；
    * 没有意图、已在计时或尚未收口时返回 null。
+   * R06：到期时通过 canElapse 重评会话状态——若有新候选/在途声纹核验/开放模型流则暂缓结束、
+   * 保留 pending 意图（待旁人被过滤或模型流收口后可恢复计时）。
    */
-  startLingerIfSettled(isSettled: boolean, onElapsed: (generation: number) => void): { lingerMs: number; generation: number } | null {
+  startLingerIfSettled(
+    isSettled: boolean,
+    onElapsed: (generation: number) => void,
+    canElapse?: () => boolean
+  ): { lingerMs: number; generation: number } | null {
     if (!this.pending || this.timer || !isSettled) return null;
     const request = this.pending;
     this.timer = setTimeout(() => {
       this.timer = null;
       // 计时期间意图若已被撤销或替换，这一次的到期不作数
       if (!this.pending || this.pending.generation !== request.generation) return;
+      if (canElapse && !canElapse()) {
+        // R06：到期瞬间会话并不处于可收口状态，保留 pending 等待后续状态变化再重评
+        return;
+      }
       this.pending = null;
       onElapsed(request.generation);
     }, request.lingerMs);

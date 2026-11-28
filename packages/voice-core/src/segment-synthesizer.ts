@@ -295,6 +295,10 @@ export class SegmentSynthesizer {
           framer.flush();
           return;
         }
+        // R08：异常断流（排除明确舍弃、真挂断与已终止计划）先交出分帧器里已收到的完整有效采样再报部分失败
+        if (!runSignal.aborted && !signal.aborted && this.deps.isActive() && plan.state !== 'terminal') {
+          framer.flush();
+        }
         throw error;
       } finally {
         runSignal.removeEventListener('abort', forwardAbort);

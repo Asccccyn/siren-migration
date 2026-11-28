@@ -27,6 +27,7 @@ export {
 export type { EndpointJudge, EndpointJudgeInput, EndpointVerdict, HandoffAction, HandoffEvaluation, HandoffParams } from './handoff-controller.ts';
 export { InputTurn } from './input-turn.ts';
 export type { InputOutcome, InputTurnHooks, InputTurnParams, InputCancelReason, InputFailCode } from './input-turn.ts';
+export { InputCoordinator, isBackchannelOnly, hasFloorIntent } from './input-coordinator.ts';
 export { OutputEngine } from './output-engine.ts';
 export type { OutputEngineDeps, OutputEnginePort } from './output-engine.ts';
 export { CallOutputQueue, ResponsePlan, isTerminalPlayback, newAttemptId } from './output-plan.ts';

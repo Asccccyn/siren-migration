@@ -107,6 +107,7 @@ export const clientWsMessageSchema = z.discriminatedUnion('t', [
     t: z.literal('playback'),
     state: z.enum(['playing', 'paused', 'idle']),
     reason: z.enum(['user_speaking', 'user_paused', 'buffer_underrun', 'output_blocked', 'waiting_for_segments', 'muted']).optional(),
+    ducked: z.boolean().optional(),
     pos: posSchema
   }),
   z.object({
@@ -190,11 +191,13 @@ export type ServerWsMessage =
       handoff_degraded: boolean;
       /** 播放无进展看门狗（ms，仅客户端使用：出声中这么久游标不推进即如实上报输出受阻；暂停期间冻结） */
       playback_no_progress_ms: number;
+      /** 可选前台发言权模式（缺省 pause；设为 duck 时普通开口降音续播，明确"停一下"仍真正暂停） */
+      floor_mode?: 'pause' | 'duck';
     }
   | { t: 'state'; state: CallLifecycle }
   | { t: 'input_opened'; input_id: string }
-  /** 复审 D02：服务端正式发言权控制指令（仅确认本人有效接话后才 pause 播放，消除旁人/脉冲误停播） */
-  | { t: 'floor'; action: 'pause' | 'resume'; input_id: string; reason?: string }
+  /** 复审 D02 / §五：服务端正式发言权控制指令（pause/resume 或 duck/unduck） */
+  | { t: 'floor'; action: 'pause' | 'resume' | 'duck' | 'unduck'; input_id: string; reason?: string; gain?: number }
   | { t: 'input_state'; input_id: string; state: InputState; reason?: string }
   /** 当前草稿快照（替换语义）：revision 单调递增，旧 revision 一律丢弃 */
   | { t: 'draft'; input_id: string; revision: number; text: string }

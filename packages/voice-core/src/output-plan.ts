@@ -73,6 +73,9 @@ export class ResponsePlan {
   readonly segments: OutputSegment[] = [];
   /** 复审 D07：与模型读流解耦的有界待准入文本暂存队列（读流永不阻塞等播放/合成水位） */
   readonly stagedPieces: Array<{ text: string; ttsScript: string; direction: string | null }> = [];
+  /** R12：暂存待合成文本的总字符数与超限标志（保留后台读流，防止无限增长） */
+  stagedChars = 0;
+  stagedOverflow = false;
   private nextContentSequence = 1;
 
   constructor(readonly responseId: string) {}
@@ -84,11 +87,22 @@ export class ResponsePlan {
     return segment;
   }
 
-  /** D07：非阻塞入队待合成正文片段，按 maxPending 预算增量提升到 segments */
-  stageContent(piece: { text: string; ttsScript: string; direction: string | null }, maxPending: number): void {
-    if (this.state === 'terminal') return;
+  /** D07 + R12：非阻塞入队待合成正文片段，按 maxPending 预算增量提升；超过全通话暂存字符预算时返回 false（不堵读流） */
+  stageContent(
+    piece: { text: string; ttsScript: string; direction: string | null },
+    maxPending: number,
+    budget?: { remainingChars: number }
+  ): boolean {
+    if (this.state === 'terminal') return false;
+    const pieceChars = piece.text.length + piece.ttsScript.length;
+    if (budget && pieceChars > budget.remainingChars) {
+      this.stagedOverflow = true;
+      return false;
+    }
     this.stagedPieces.push(piece);
+    this.stagedChars += pieceChars;
     this.promotePending(maxPending);
+    return true;
   }
 
   /** D07：当活跃 pending/synthesizing 片段低于 maxPending 时，把暂存文本逐段准入为 OutputSegment */
@@ -99,6 +113,7 @@ export class ResponsePlan {
     let promoted = 0;
     while (active < cap && this.stagedPieces.length > 0) {
       const next = this.stagedPieces.shift()!;
+      this.stagedChars = Math.max(0, this.stagedChars - (next.text.length + next.ttsScript.length));
       this.addSegment(next.text, 'content', { ttsScript: next.ttsScript, direction: next.direction });
       active += 1;
       promoted += 1;
@@ -177,6 +192,7 @@ export class ResponsePlan {
     this.state = 'terminal';
     this.termination = kind;
     this.stagedPieces.length = 0;
+    this.stagedChars = 0;
     const toCancel: OutputSegment[] = [];
     for (const segment of this.segments) {
       if (segment.state === 'pending' || segment.state === 'synthesizing') {
@@ -200,7 +216,7 @@ export class ResponsePlan {
     if (!this.synthesisTerminal) return null;
     // 已下发音频的片段（含失败但前缀有效的）要等客户端的播放终态
     if (this.segments.some((segment) => segment.playback.attemptId !== null && !isTerminalPlayback(segment.playback.state))) return null;
-    const bad = this.truncated || this.segments.some(
+    const bad = this.truncated || this.stagedOverflow || this.segments.some(
       (segment) =>
         segment.state === 'failed'
         || (segment.completeness !== null && segment.completeness !== 'complete')
@@ -290,14 +306,23 @@ export class CallOutputQueue {
     return this.plans.some((plan) => plan.segments.some((segment) => segment.sentSamples > 0));
   }
 
+  /** R12：当前全通话所有活动回复暂存待合成文本的总字符数 */
+  get totalStagedChars(): number {
+    let sum = 0;
+    for (const plan of this.plans) {
+      if (plan.state !== 'terminal') sum += plan.stagedChars;
+    }
+    return sum;
+  }
+
   /**
-   * 复审 D06：明确舍弃定位当前队首（实际正在听/被暂停的那条未播完回复 A），
-   * 绝不反向选到后面新排队的 B。
+   * 复审 D06 + R07：明确舍弃定位当前队首（实际正在听/被暂停、或已听前句但模型仍在流式出字的
+   * 未封口回复 A），绝不反向选到后面新排队的 B，也不因句间暂时无待播段而漏选未封口的 A。
    */
   interruptedTarget(): ResponsePlan | null {
     for (let i = 0; i < this.plans.length; i++) {
       const plan = this.plans[i]!;
-      if (plan.state !== 'terminal' && plan.hasUnsettledAudio) return plan;
+      if (plan.state !== 'terminal' && (plan.hasUnsettledAudio || !plan.textClosed)) return plan;
     }
     return null;
   }

@@ -408,7 +408,12 @@ describe('只暂停不取消：插话保留旧回复并排队（A05、A06）', (
         segmentsDrained: 1,
         partial: { sequence: 2, playedSamples: expect.any(Number), totalSamples: Number(second.total_samples) },
         unplayedFrom: 3,
-        discarded: false
+        discarded: false,
+        segments: [
+          { sequence: 1, state: 'drained', playedSamples: expect.any(Number), totalSamples: expect.any(Number) },
+          { sequence: 2, state: 'partial', playedSamples: expect.any(Number), totalSamples: Number(second.total_samples) },
+          { sequence: 3, state: 'sent', playedSamples: 0, totalSamples: expect.any(Number) }
+        ]
       }
     ]);
     expect(report[0]!.partial!.playedSamples).toBe(Number(second.total_samples) / 2);

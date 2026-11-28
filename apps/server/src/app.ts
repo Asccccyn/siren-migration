@@ -260,6 +260,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     version: SIREN_VERSION,
     providers: {
       asr: providers.active.asr,
+      asrBatch: providers.active.asrBatch,
+      asrEngineModel: providers.active.asrEngineModel,
       asyncTts: providers.active.asyncTts,
       realtimeTts: providers.active.realtimeTts,
       coreBridge: providers.active.coreBridge,

@@ -56,6 +56,8 @@ export class HttpCoreBridge implements CoreBridge {
           modality: input.modality,
           text: input.text,
           ...(input.audioRef ? { audio_ref: input.audioRef } : {}),
+          ...(typeof input.audioDurationMs === 'number' && Number.isFinite(input.audioDurationMs) ? { audio_duration_ms: Math.round(input.audioDurationMs) } : {}),
+          ...(input.degradedAsr ? { degraded_asr: true } : {}),
           ...(input.playbackReport?.length
             ? {
                 playback_report: input.playbackReport.map((report) => ({
@@ -72,7 +74,17 @@ export class HttpCoreBridge implements CoreBridge {
                       }
                     : {}),
                   unplayed_from: report.unplayedFrom,
-                  discarded: report.discarded
+                  discarded: report.discarded,
+                  ...(report.segments?.length
+                    ? {
+                        segments: report.segments.map((seg) => ({
+                          sequence: seg.sequence,
+                          state: seg.state,
+                          played_samples: seg.playedSamples,
+                          total_samples: seg.totalSamples
+                        }))
+                      }
+                    : {})
                 }))
               }
             : {}),

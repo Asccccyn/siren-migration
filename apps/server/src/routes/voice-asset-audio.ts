@@ -28,6 +28,7 @@ export function registerVoiceAssetAudioRoute(app: FastifyInstance, deps: VoiceAs
       await reply.code(200)
         .header('Content-Type', CONTENT_TYPES[asset.audioFormat] ?? 'application/octet-stream')
         .header('Content-Length', bytes.length)
+        .header('x-siren-duration-ms', String(asset.durationMs))
         .send(bytes);
     } catch {
       await reply.code(404).send({ error: 'object_missing' });

@@ -3,9 +3,17 @@
  * Siren 不直接绑定任何 LLM；人格 / 记忆 / 对话历史 / 工具全部由Peer Core 负责。
  */
 
+/** 单段播放实况（无损传递：逐段状态与采样游标） */
+export interface CorePlaybackSegment {
+  sequence: number;
+  state: 'unplayed' | 'sent' | 'drained' | 'partial' | 'failed' | 'cancelled' | 'unknown';
+  playedSamples: number;
+  totalSamples: number | null;
+}
+
 /**
  * 本通话此前一条回复的播放事实（片段粒度；没有词级对齐，不伪造"已听字数"）。
- * 宿主据此让模型区分"生成了什么"与"她实际听到了什么"。
+ * 宿主据此让模型区分"生成了什么"与"播放器实际播出了什么"。
  */
 export interface CorePlaybackReport {
   responseId: string;
@@ -13,10 +21,12 @@ export interface CorePlaybackReport {
   segmentsDrained: number;
   /** 部分播放的片段（最多一条）：已播采样帧 / 应有采样帧 */
   partial?: { sequence: number; playedSamples: number; totalSamples: number | null };
-  /** 从未出声的片段序号范围 */
+  /** 首个未播完/未出声的片段序号（兼容字段；逐段实况以 segments 为准） */
   unplayedFrom: number | null;
   /** 被用户明确舍弃 */
   discarded: boolean;
+  /** 逐段无损播放状态（供宿主准确区分 1、2、4 已播、3 失败等非连续区间） */
+  segments?: CorePlaybackSegment[];
 }
 
 /** 程序触发的通话话轮：没有用户发言，由 S 的同一通话控制器给出的一次发言机会 */
@@ -34,6 +44,10 @@ export interface CoreTurnInput {
   /** 2026-10-24 协议②：本轮用户原声资产引用（siren:<voice_asset_id>）——est 取回字节绑
    *  消息附件，供 oído 快证据/按需深听；缺省=该轮无原声（纯文本轮）。 */
   audioRef?: string;
+  /** 本轮用户原声真实时长（ms）；供宿主如实写入 voice_transcripts.duration_ms */
+  audioDurationMs?: number;
+  /** 本轮 ASR 终稿是否经超时降级（如实透传，不掩盖可能缺尾） */
+  degradedAsr?: boolean;
   /** 本通话此前回复的"已生成 vs 已播"事实（随下一次用户话轮上报） */
   playbackReport?: CorePlaybackReport[];
   /** 程序触发的通话话轮（开场机会 / 主动发言机会） */

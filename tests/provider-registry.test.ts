@@ -29,6 +29,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   it('配置 R2 凭据后使用 R2 存储', () => {
     const config = loadConfig({
       NODE_ENV: 'development',
+      ASR_PROVIDER: 'mock',
       R2_ACCOUNT_ID: 'acc',
       R2_ACCESS_KEY_ID: 'key',
       R2_SECRET_ACCESS_KEY: 'secret',
@@ -47,6 +48,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   it('生产环境 MockCoreBridge 被拒绝；豁免开关可放开（仅调试）', () => {
     const env = {
       NODE_ENV: 'production',
+      ASR_PROVIDER: 'volc',
       VOLC_APP_ID: 'app',
       VOLC_ACCESS_TOKEN: 'token',
       SIREN_CORE_BRIDGE: 'mock',
@@ -98,10 +100,19 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   });
 
   it('Provider 可替换：bundle 对象满足接口（duck typing 检查）', () => {
-    const config = loadConfig({ NODE_ENV: 'development' });
+    const config = loadConfig({
+      NODE_ENV: 'development',
+      TENCENT_ASR_APP_ID: '1250000001',
+      TENCENT_ASR_SECRET_ID: 'sid',
+      TENCENT_ASR_SECRET_KEY: 'skey'
+    });
     const bundle = buildProviders(config, silentLogger);
+    expect(bundle.active.asr).toBe('tencent');
+    expect(bundle.active.asrBatch).toBe('tencent');
+    expect(bundle.active.asrEngineModel).toBe('16k_zh');
     expect(typeof bundle.asr.transcribe).toBe('function');
     expect(typeof bundle.asr.createStream).toBe('function');
+    expect(typeof bundle.asrBatch.transcribe).toBe('function');
     expect(typeof bundle.asyncTts.synthesize).toBe('function');
     expect(typeof bundle.realtimeTts.synthesizeStream).toBe('function');
     expect(typeof bundle.core.streamReply).toBe('function');
@@ -136,6 +147,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
 describe('Provider/配置近邻回归', () => {
   it.each(['', ' ', '\t\n'])('生产拒绝空或空白R2 bucket %j，装配共享同一判定', (bucket) => {
     const config = loadConfig({ NODE_ENV: 'production', SIREN_ALLOW_MOCK_IN_PRODUCTION: 'true',
+      ASR_PROVIDER: 'mock',
       SIREN_INTERNAL_TOKEN: 'synthetic', SIREN_SIGNING_SECRET: 'synthetic',
       R2_ACCOUNT_ID: 'a', R2_ACCESS_KEY_ID: 'k', R2_SECRET_ACCESS_KEY: 's', R2_BUCKET: bucket });
     expect(config.r2.bucket).toBe('');
@@ -145,7 +157,7 @@ describe('Provider/配置近邻回归', () => {
   });
 
   it('R2配置统一去除边缘空格，正常值仍使用R2（不进行请求）', () => {
-    const config = loadConfig({ R2_ACCOUNT_ID: ' a ', R2_ACCESS_KEY_ID: ' k ', R2_SECRET_ACCESS_KEY: ' s ', R2_BUCKET: ' example-bucket ' });
+    const config = loadConfig({ ASR_PROVIDER: 'mock', R2_ACCOUNT_ID: ' a ', R2_ACCESS_KEY_ID: ' k ', R2_SECRET_ACCESS_KEY: ' s ', R2_BUCKET: ' example-bucket ' });
     expect(config.r2).toEqual({ accountId: 'a', accessKeyId: 'k', secretAccessKey: 's', bucket: 'example-bucket' });
     const bundle = buildProviders(config, silentLogger);
     try { expect(bundle.active.storage).toBe('r2:example-bucket'); } finally { bundle.dispose?.(); }

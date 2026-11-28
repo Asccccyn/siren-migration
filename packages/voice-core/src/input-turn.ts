@@ -228,10 +228,10 @@ export class InputTurn {
     return evaluation.verdict === 'explicit_wait' || evaluation.verdict === 'incomplete';
   }
 
-  /** 静音/挂断前的显式收口：有话就交棒，没话就作废 */
-  async finalizeNow(): Promise<void> {
+  /** 静音/挂断前的显式收口：有话就交棒，没话就作废；respectExplicitWait=true 时终稿若首次出现等待/未完成仍保留回合（R03） */
+  async finalizeNow(options?: { respectExplicitWait?: boolean }): Promise<void> {
     if (this.state !== 'open') return;
-    await this.beginFinalize({ forced: true });
+    await this.beginFinalize({ forced: !options?.respectExplicitWait, respectExplicitWait: options?.respectExplicitWait });
   }
 
   cancel(reason: InputCancelReason): void {
@@ -396,7 +396,7 @@ export class InputTurn {
     }
   }
 
-  private async beginFinalize(opts?: { forced?: boolean }): Promise<void> {
+  private async beginFinalize(opts?: { forced?: boolean; respectExplicitWait?: boolean }): Promise<void> {
     if (this.state !== 'open') return;
     this.state = 'finalizing';
     const generation = ++this.finalizeGeneration;
@@ -435,8 +435,9 @@ export class InputTurn {
       this.cancel('no_speech');
       return;
     }
-    // 复审 D01：ASR 终稿可能首次给出「让我想想」或带标点半句「因为……」，必须跨不可撤销点前重评！
-    if (!opts?.forced) {
+    // 复审 D01 + R03：ASR 终稿可能首次给出「让我想想」或带标点半句「因为……」「我正准备把钥匙交给。」；
+    // 静音触发收终稿时（respectExplicitWait=true）同样必须在不可撤销边界重评实际终稿！
+    if (!opts?.forced || opts?.respectExplicitWait) {
       const postEval = this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText }, 0);
       if (postEval.verdict === 'explicit_wait' || postEval.verdict === 'incomplete') {
         this.state = 'open';

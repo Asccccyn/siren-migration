@@ -75,6 +75,8 @@ export class OutputEngine {
   private readonly metrics = new Map<string, LatencyTracker>();
   /** D08：单条回复释放后仅保留有界未听摘要（最多 8 条），不保留整份 ResponsePlan 与全文 */
   private readonly settledReports: CorePlaybackReport[] = [];
+  /** 记录已上报给宿主的播放摘要指纹（仅在状态变化时上报，避免重复注入同一旧状态） */
+  private readonly lastReportedPlaybackSig = new Map<string, string>();
   private readonly style: VoiceStyle;
   private active = true;
   private readonly receipts: PlaybackReceipts;
@@ -189,6 +191,12 @@ export class OutputEngine {
     const partialSegment = plan.segments.find(
       (segment) => segment.playback.state === 'partial' || (segment.playback.state === 'sent' && segment.playback.playedSamples > 0)
     );
+    const segments = plan.segments.map((segment) => ({
+      sequence: segment.sequence,
+      state: segment.playback.state,
+      playedSamples: segment.playback.playedSamples,
+      totalSamples: segment.totalSamples
+    }));
     return {
       responseId: plan.responseId,
       segmentsTotal: summary.total,
@@ -197,8 +205,26 @@ export class OutputEngine {
         ? { partial: { sequence: partialSegment.sequence, playedSamples: partialSegment.playback.playedSamples, totalSamples: partialSegment.totalSamples } }
         : {}),
       unplayedFrom: summary.unplayedFrom,
-      discarded
+      discarded,
+      segments
     };
+  }
+
+  /** 只向宿主上报相对上次有变化的播放实况（避免旧回复无变化的播放说明在后续多轮重复注入） */
+  private changedPlaybackReports(limit = 5): CorePlaybackReport[] {
+    const all = this.playbackReports(limit);
+    const changed: CorePlaybackReport[] = [];
+    for (const report of all) {
+      const sig = JSON.stringify(report);
+      if (this.lastReportedPlaybackSig.get(report.responseId) === sig) continue;
+      this.lastReportedPlaybackSig.set(report.responseId, sig);
+      changed.push(report);
+    }
+    if (this.lastReportedPlaybackSig.size > 32) {
+      const oldest = this.lastReportedPlaybackSig.keys().next().value;
+      if (oldest) this.lastReportedPlaybackSig.delete(oldest);
+    }
+    return changed;
   }
 
   segmentPlaybackFacts(): CallSegmentPlayback[] {
@@ -213,7 +239,7 @@ export class OutputEngine {
    * 为一次已提交的用户话轮（或程序触发的通话话轮）读取模型流并生成输出计划。
    * 模型流结束（或失败）即返回，不等待合成与播放。
    */
-  startResponse(params: { turnId: string; userText: string; audioRef?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): ResponsePlan {
+  startResponse(params: { turnId: string; userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; trigger?: CoreCallTrigger; metrics: LatencyTracker }): ResponsePlan {
     const plan = new ResponsePlan(params.turnId);
     this.queue.add(plan);
     this.metrics.set(params.turnId, params.metrics);
@@ -227,7 +253,7 @@ export class OutputEngine {
     return plan;
   }
 
-  private async readModelStream(plan: ResponsePlan, turnId: string, params: { userText: string; audioRef?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): Promise<void> {
+  private async readModelStream(plan: ResponsePlan, turnId: string, params: { userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; trigger?: CoreCallTrigger; metrics: LatencyTracker }): Promise<void> {
     const { realtime } = this.deps;
     const splitter = new SentenceSplitter({ softChars: realtime.segments.softChars, maxChars: realtime.segments.maxChars });
     const input: CoreTurnInput = {
@@ -237,7 +263,9 @@ export class OutputEngine {
       text: params.userText,
       modality: 'voice_call',
       ...(params.audioRef ? { audioRef: params.audioRef } : {}),
-      playbackReport: params.trigger ? [] : this.playbackReports(),
+      ...(typeof params.audioDurationMs === 'number' && Number.isFinite(params.audioDurationMs) ? { audioDurationMs: Math.round(params.audioDurationMs) } : {}),
+      ...(params.degradedAsr ? { degradedAsr: true } : {}),
+      playbackReport: params.trigger ? [] : this.changedPlaybackReports(),
       ...(params.trigger ? { trigger: params.trigger } : {})
     };
     const cancelled = (): boolean => !this.active || this.readers.get(turnId)?.controller.signal.aborted === true;
@@ -329,7 +357,29 @@ export class OutputEngine {
         this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: piece.length });
         continue;
       }
-      plan.stageContent({ text: piece, ttsScript: script.ttsScript, direction: script.direction }, this.deps.realtime.segments.maxPending);
+      const maxStagedChars = this.deps.realtime.segments.maxStagedChars ?? 120_000;
+      const remainingChars = Math.max(0, maxStagedChars - this.queue.totalStagedChars);
+      const wasOverflow = plan.stagedOverflow;
+      const accepted = plan.stageContent(
+        { text: piece, ttsScript: script.ttsScript, direction: script.direction },
+        this.deps.realtime.segments.maxPending,
+        { remainingChars }
+      );
+      if (!accepted) {
+        if (!wasOverflow && plan.stagedOverflow) {
+          this.log.warn('output_staged_budget_exceeded', {
+            response_id: plan.responseId,
+            staged_chars: this.queue.totalStagedChars,
+            max_staged_chars: maxStagedChars
+          });
+          this.deps.port.sendJson({
+            t: 'notice',
+            code: 'output_staged_budget_exceeded',
+            message: '本条回复待播文本超过音频暂存上限，正文已完整保留，超出部分不再排队合成。'
+          });
+        }
+        continue;
+      }
       if (script.unknownTags.length > 0) {
         this.log.info('tts_tags_unsupported', { response_id: plan.responseId, tags: script.unknownTags.length });
       }

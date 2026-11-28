@@ -73,3 +73,52 @@ export function buildSignedUrl(params: TencentSignParams, voiceId: string, nowS:
 export function newVoiceId(): string {
   return randomUUID().replace(/-/g, '');
 }
+
+export interface TencentFlashSignParams {
+  appId: string;
+  secretId: string;
+  secretKey: string;
+  /** 完整或不含协议的地址，如 https://asr.cloud.tencent.com/asr/flash/v1 */
+  endpointUrl: string;
+  engineType: string;
+  voiceFormat: string;
+  hotwordId?: string;
+  filterModal?: 0 | 1 | 2;
+  firstChannelOnly?: 0 | 1;
+  wordInfo?: 0 | 1 | 2;
+}
+
+/**
+ * 腾讯云录音文件识别极速版（asr/flash/v1）签名：
+ * - 所有 query 参数按参数名 ASCII 字典序拼接；
+ * - 签名原文：`POST<host><path>/<appid>?<sortedQuery>`；
+ * - Authorization 头：`Base64(HmacSHA1(签名原文, SecretKey))`（不 URLencode）。
+ */
+export function buildFlashSignedRequest(
+  params: TencentFlashSignParams,
+  nowS: number = Math.floor(Date.now() / 1000)
+): { url: string; authorization: string; engineType: string } {
+  const query = new URLSearchParams();
+  query.set('engine_type', params.engineType);
+  query.set('filter_modal', String(params.filterModal ?? 0));
+  query.set('first_channel_only', String(params.firstChannelOnly ?? 1));
+  if (params.hotwordId) query.set('hotword_id', params.hotwordId);
+  query.set('secretid', params.secretId);
+  query.set('timestamp', String(nowS));
+  query.set('voice_format', params.voiceFormat);
+  query.set('word_info', String(params.wordInfo ?? 0));
+
+  const sorted = [...query.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const joined = sorted.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+  const trimmed = params.endpointUrl.replace(/\/$/, '');
+  const scheme = trimmed.startsWith('http://') ? 'http' : 'https';
+  const endpointNoScheme = trimmed.replace(/^https?:\/\//, '');
+  const pathWithApp = `${endpointNoScheme}/${encodeURIComponent(params.appId)}`;
+  const signText = `POST${pathWithApp}?${joined}`;
+  const authorization = createHmac('sha1', params.secretKey).update(signText).digest('base64');
+  return {
+    url: `${scheme}://${pathWithApp}?${joined}`,
+    authorization,
+    engineType: params.engineType
+  };
+}

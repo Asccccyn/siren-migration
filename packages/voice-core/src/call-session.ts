@@ -224,15 +224,20 @@ export class CallSession {
         ...(deps.hotwords?.length ? { hotwords: deps.hotwords } : {})
       },
       ledger: this.ledger,
+      floorMode: realtime.floorMode,
       sendJson: (message) => this.downlink.sendJson(message),
       isEnded: () => this.closed || this.closing,
       track: (work) => this.downlink.own(work),
       output: {
+        hasUnsettledAudio: () => this.output.hasUnsettledAudio,
         interruptedTarget: () => this.output.interruptedTarget(),
         discardResponse: (responseId, reason) => this.output.discardResponse(responseId, reason),
         startResponse: (params) => this.output.startResponse(params)
       },
-      onStateChanged: () => this.updateProactive(),
+      onStateChanged: () => {
+        this.updateProactive();
+        this.maybeStartHangupLinger();
+      },
       onSpeechStarted: () => {
         this.pendingOpeningEventId = null;
         this.cancelHangup('new_input'); // 她又开口了：取消模型挂断的 linger
@@ -399,7 +404,8 @@ export class CallSession {
         unvoiced_after_ms: vad.unvoicedAfterMs
       },
       handoff_degraded: this.deps.handoff.degraded,
-      playback_no_progress_ms: this.deps.config.realtime.playbackNoProgressMs
+      playback_no_progress_ms: this.deps.config.realtime.playbackNoProgressMs,
+      ...(this.deps.config.realtime.floorMode === 'duck' ? { floor_mode: 'duck' as const } : {})
     });
     this.downlink.sendJson({ t: 'state', state: this.state });
   }
@@ -452,6 +458,7 @@ export class CallSession {
   private onModelState(state: ModelExecState, responseId?: string): void {
     this.downlink.sendJson({ t: 'model_state', state, ...(responseId ? { response_id: responseId } : {}) });
     this.updateProactive();
+    if (state === 'idle') this.maybeStartHangupLinger();
   }
 
   private onOutputMaybeEmpty(): void {
@@ -495,14 +502,19 @@ export class CallSession {
     this.log.info('hangup_cancelled', { reason, generation });
   }
 
-  /** 待应播内容真实收口后才进入 linger；用户硬挂断不经过这里 */
+  /** 待应播内容与模型流全部真实收口后才进入 linger，且到期瞬间再次重评（R06）；用户硬挂断不经过这里 */
   private maybeStartHangupLinger(): void {
-    if (this.closed) return;
-    const settled = !this.input.isOpen && !this.output.hasUnsettledAudio;
-    const started = this.hangup.startLingerIfSettled(settled, (generation) => {
-      this.log.info('call_hangup_linger_elapsed', { generation });
-      this.destroy('model_hangup', { code: 1000, reason: 'linger elapsed without new speech' });
-    });
+    if (this.closed || this.closing) return;
+    const isSettledNow = (): boolean => !this.closed && !this.closing && !this.input.isOpen && !this.hasUnsettledWork;
+    const started = this.hangup.startLingerIfSettled(
+      isSettledNow(),
+      (generation) => {
+        if (!isSettledNow()) return;
+        this.log.info('call_hangup_linger_elapsed', { generation });
+        this.destroy('model_hangup', { code: 1000, reason: 'linger elapsed without new speech' });
+      },
+      isSettledNow
+    );
     if (started) this.downlink.sendJson({ t: 'notice', code: 'hangup_linger', message: `${Math.round(started.lingerMs / 1000)} 秒内不开口就挂断。` });
   }
 

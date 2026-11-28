@@ -51,12 +51,13 @@ export interface HandoffEvaluation {
 
 /** 本人明确要求等待：第一人称、针对当前对话的等待/暂停意图 */
 const WAIT_RE = /(等一?下|等下|等等|稍等|等会儿|等一会|让我想(一)?想|我想(一)?想|让我理(一)?理|先别(说|急|接话|说话|出声|打断)|别接话|你先别说|让我缓(一)?缓|让我消化(一)?下)/;
-/** 明显未完成的续说标志（分句末尾） */
-const CONTINUATION_RE = /(然后|但是|可是|不过|因为|所以|而且|还有|比如|例如|或者|以及|就是|那个|我想说(的是)?|我想|我觉得|我是说|我的意思|当时|结果|加上|另外|要是|如果|哪怕|虽然|接下来|本来|其实|就是说|应该是|可能是|好像是)[，,、\s嗯呃啊呢的话]*$/;
+/** 明显未完成的续说标志（分句末尾，含 R03 缺宾语的及物动词/介词短语如"交给。"） */
+const CONTINUATION_RE = /(然后|但是|可是|不过|因为|所以|而且|还有|比如|例如|或者|以及|就是|那个|我想说(的是)?|我想|我觉得|我是说|我的意思|当时|结果|加上|另外|要是|如果|哪怕|虽然|接下来|本来|其实|就是说|应该是|可能是|好像是|交给|递给|送给|发给|转给|借给|还给|留给|带给|写给|拿给|卖给|租给|分给|托给|准备把|正准备把|打算把|想要把|把|将|向|往|从|对于|关于|除了|为了|按照|根据|通过|沿着|朝着|对着|冲着|趁着|直到|除非|一旦|只要|准备去|打算去|想要去|正在|刚要|正要)[，,、\s嗯呃啊呢的话]*$/;
 /** 明确的交棒口令（不是必需的口令：没有它也按静音阈值交棒） */
 const HANDOFF_CUE_RE = /(你(说|讲|来|回答吧|回答|说说|怎么看|觉得呢|说呢)|该你(了|说)|换你说|你说吧|你来讲|好了|行了吧|可以了|就这样吧?|就这样)$|你呢[？?]$/;
-/** 第三人称转述/引用：等待意图不是她自己的 */
-const THIRD_PERSON_LEAD = /(他|她|它|他们|她们|老板|妈|爸|妈妈|爸爸|老师|同事|朋友|医生|客服|人家)[^，。！？]{0,6}(让|叫|要|跟|和|对|说|吩咐|嘱咐)/;
+/** 第三人称转述/引用：等待意图不是她自己的（含同分句及跨逗号/冒号的前导句，R03） */
+const THIRD_PERSON_LEAD = /(他|她|它|他们|她们|老板|妈|爸|妈妈|爸爸|老师|同事|朋友|医生|客服|人家|对方|别人)[^，。！？]{0,6}(让|叫|要|跟|和|对|说|讲|喊|吩咐|嘱咐|告诉)/;
+const THIRD_PERSON_BEFORE_LEAD = /(他|她|它|他们|她们|老板|妈|爸|妈妈|爸爸|老师|同事|朋友|医生|客服|人家|对方|别人)[^。！？!?\n]{0,12}(说|讲|喊|叫|让|要|吩咐|嘱咐|告诉|回复|表示)[，,：:\s]*$/;
 const SENTENCE_END = /[。！？!?…；;：:]$/;
 /** 明确表示未说完的尾标点（省略号、冒号、逗号、顿号） */
 const INCOMPLETE_PUNCT_END = /(……|…|\.{2,}|[：:，,、])$/;
@@ -79,6 +80,9 @@ export function detectExplicitWait(text: string): boolean {
   if (!WAIT_RE.test(clause)) return false;
   if (THIRD_PERSON_LEAD.test(clause)) return false;
   const before = trimmed.slice(0, trimmed.lastIndexOf(clause));
+  // R03：跨逗号/冒号的第三人称转述（如「他说，等一下。」）不属于本人等待意图
+  const sameSentenceBefore = before.slice(Math.max(before.lastIndexOf('。'), before.lastIndexOf('！'), before.lastIndexOf('？'), before.lastIndexOf('!'), before.lastIndexOf('?'), before.lastIndexOf('\n')) + 1);
+  if (THIRD_PERSON_BEFORE_LEAD.test(sameSentenceBefore)) return false;
   const opens = (before.match(/[“「『‘]/g) ?? []).length;
   const closes = (before.match(/[”」』’]/g) ?? []).length;
   const asciiQuotes = (before.match(/"/g) ?? []).length;

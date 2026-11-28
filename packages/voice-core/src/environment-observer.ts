@@ -24,6 +24,9 @@ export interface EnvironmentAnalysisEvent {
 export interface EnvironmentAnalysisResult {
   analysisId: string;
   events: EnvironmentAnalysisEvent[];
+  method?: string;
+  modelVersion?: string;
+  rawAudioPurged?: boolean;
 }
 
 export interface EnvironmentWindowMeta {
@@ -245,7 +248,8 @@ export class EnvironmentObserver {
       }
       const key = `${event.cls}@${Math.round((fromMs + event.startMs) / 1000)}`;
       if (!short.some((item) => item.key === key)) {
-        short.push({ key, class: event.cls, at, duration: 'short', uncertainty: event.uncertainty });
+        const endAt = event.endMs > event.startMs ? new Date(fromMs + event.endMs).toISOString() : undefined;
+        short.push({ key, class: event.cls, at, ...(endAt ? { end_at: endAt } : {}), duration: 'short', uncertainty: event.uncertainty });
       }
     }
     // 合并窗口内尚未投递/尚未过期的短事件摘要：只保留最新窗口不会无声覆盖已检出的短促事件
@@ -262,6 +266,13 @@ export class EnvironmentObserver {
       observation_id: `env_${result.analysisId}`,
       analysis_id: result.analysisId,
       version: this.windowIndex,
+      capture_id: this.captureId,
+      source: {
+        provider: 'oido',
+        ...(result.method ? { method: result.method } : {}),
+        ...(result.modelVersion ? { model_version: result.modelVersion } : {}),
+        ...(result.rawAudioPurged !== undefined ? { raw_audio_purged: result.rawAudioPurged } : {})
+      },
       window: { from, to },
       events: [
         ...this.continuous.map((item) => ({ class: item.cls, at: to, duration: 'continuous' as const, uncertainty: item.uncertainty })),
@@ -269,6 +280,7 @@ export class EnvironmentObserver {
       ],
       coverage: { analyzed_s: Math.round(analyzedSamples / this.deps.sampleRate), gaps },
       possibly_contaminated: contamination > 0.2,
+      contamination_ratio: Math.round(contamination * 1000) / 1000,
       expires_at: new Date(nowMs + ttlMs).toISOString()
     };
     this.log.info('environment_observation', {

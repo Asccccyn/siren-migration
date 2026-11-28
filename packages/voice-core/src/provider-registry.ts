@@ -19,7 +19,7 @@ import type { CoreBridge } from '@siren/core-bridge';
 import { ElevenLabsTtsProvider } from '@siren/provider-elevenlabs';
 import { LocalTtsProvider } from '@siren/provider-local-tts';
 import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
-import { TencentStreamAsrProvider, tencentBatchUnavailable } from '@siren/provider-tencent-asr';
+import { TencentBatchAsrProvider, TencentStreamAsrProvider } from '@siren/provider-tencent-asr';
 import { VolcBatchAsrProvider, VolcStreamAsrProvider } from '@siren/provider-volc-asr';
 import { VolcBatchTtsProvider, VolcBidirectionalTtsProvider } from '@siren/provider-volc-tts';
 import { buildWav, pcmDurationMs } from '@siren/audio';
@@ -47,7 +47,15 @@ export interface ProviderBundle {
   store: ObjectStore;
   warnings: string[];
   /** 实际生效的 provider 名（写入 call_sessions 元数据） */
-  active: { asr: string; asrBatch: string | null; asyncTts: string; realtimeTts: string; coreBridge: string; storage: string };
+  active: {
+    asr: string;
+    asrBatch: string | null;
+    asrEngineModel: string | null;
+    asyncTts: string;
+    realtimeTts: string;
+    coreBridge: string;
+    storage: string;
+  };
   /** 长生命周期资源清理（如火山双向流式 WebSocket 共享连接），app 关停时调用 */
   dispose?: () => void;
 }
@@ -60,19 +68,38 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   // --- ASR（实时流） ---
   let asr: AsrProvider;
   let asrName = config.providers.asr;
+  let asrEngineModel: string | null = null;
+  let tencentBatch: TencentBatchAsrProvider | null = null;
+  const getTencentBatch = (): TencentBatchAsrProvider => {
+    if (!tencentBatch) {
+      const issues = tencentAsrConfigurationIssues(config);
+      if (issues.length > 0) throw new Error(`腾讯 ASR 配置不全：${issues.join('；')}`);
+      tencentBatch = new TencentBatchAsrProvider({
+        appId: config.tencent.appId,
+        secretId: config.tencent.secretId,
+        secretKey: config.tencent.secretKey,
+        endpointUrl: config.tencent.batchUrl,
+        engineType: config.tencent.batchEngineType,
+        hotwordId: config.tencent.hotwordId || undefined,
+        timeoutMs: config.tencent.httpTimeoutMs
+      }, logger);
+    }
+    return tencentBatch;
+  };
   const volcAsrReady = Boolean((config.volc.appId && config.volc.accessToken) || config.volc.apiKey);
   if (asrName === 'mock') {
     assertMockAllowed(isProd, 'ASR_PROVIDER');
     asr = new MockAsrProvider();
   } else if (asrName === 'volc' && volcAsrReady) {
     asr = compositeVolcAsr(config);
+    asrEngineModel = config.volc.asrCluster;
   } else if (asrName === 'volc' && !volcAsrReady) {
     if (isProd) throw new Error('VOLC_API_KEY 或 VOLC_APP_ID/VOLC_ACCESS_TOKEN 未配置，生产环境禁止回退 mock');
     warnings.push('火山 ASR 凭据缺失，开发环境回退 MockAsrProvider');
     asrName = 'mock(dev-fallback)';
     asr = new MockAsrProvider();
   } else if (asrName === 'tencent') {
-    // 腾讯候选：配置不全明确报缺什么，不静默换 provider（任何环境）
+    // 腾讯 ASR（默认主用）：配置不全明确报缺什么，绝不静默换火山或 mock（任何环境）
     const issues = tencentAsrConfigurationIssues(config);
     if (issues.length > 0) throw new Error(`ASR_PROVIDER=tencent 配置不全：${issues.join('；')}`);
     const stream = new TencentStreamAsrProvider({
@@ -84,16 +111,27 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
       hotwordId: config.tencent.hotwordId || undefined,
       connectTimeoutMs: config.tencent.connectTimeoutMs
     }, logger);
-    asr = { transcribe: tencentBatchUnavailable.transcribe, createStream: (options, handlers) => stream.createStream(options, handlers) };
+    const batch = getTencentBatch();
+    asrEngineModel = config.tencent.engineModelType;
+    asr = {
+      transcribe: (input) => batch.transcribe(input),
+      createStream: (options, handlers) => stream.createStream(options, handlers)
+    };
   } else {
     throw new Error(`不支持的 ASR_PROVIDER: ${asrName}`);
   }
 
-  // --- ASR（录音/语音条转写）：显式配置优先；否则跟随 ASR_PROVIDER 的同族批量实现 ---
-  let asrBatch: BatchAsrProvider = asrName.startsWith('mock') ? asr : volcBatchProvider(config);
-  let asrBatchName: string | null = asrName.startsWith('mock') ? 'mock' : 'volc';
+  // --- ASR（录音/语音条转写）：显式配置优先；否则严格跟随 ASR_PROVIDER 同提供方（腾讯实时 → 腾讯极速版，绝不回落火山） ---
+  let asrBatch: BatchAsrProvider;
+  let asrBatchName: string | null;
   if (config.providers.asrBatch) {
-    if (config.providers.asrBatch === 'volc' && volcAsrReady) {
+    if (config.providers.asrBatch === 'tencent') {
+      asrBatch = getTencentBatch();
+      asrBatchName = 'tencent';
+    } else if (config.providers.asrBatch === 'volc') {
+      if (!volcAsrReady) {
+        throw new Error('ASR_BATCH_PROVIDER=volc 需要配置 VOLC_API_KEY 或 VOLC_APP_ID/VOLC_ACCESS_TOKEN');
+      }
       asrBatch = volcBatchProvider(config);
       asrBatchName = 'volc';
     } else if (config.providers.asrBatch === 'mock') {
@@ -101,13 +139,17 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
       asrBatch = new MockAsrProvider();
       asrBatchName = 'mock';
     } else {
-      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 volc | mock）`);
+      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 tencent | volc | mock）`);
     }
   } else if (asrName === 'tencent') {
-    // 腾讯候选只实现实时流：录音转写没有隐式回落
-    asrBatch = { transcribe: tencentBatchUnavailable.transcribe };
-    asrBatchName = null;
-    warnings.push('ASR_PROVIDER=tencent 未配置 ASR_BATCH_PROVIDER：语音条转写将明确失败（不会静默改用其他 provider）');
+    asrBatch = getTencentBatch();
+    asrBatchName = 'tencent';
+  } else if (asrName.startsWith('mock')) {
+    asrBatch = asr;
+    asrBatchName = 'mock';
+  } else {
+    asrBatch = volcBatchProvider(config);
+    asrBatchName = 'volc';
   }
 
   // --- TTS ---
@@ -287,6 +329,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     active: {
       asr: asrName,
       asrBatch: asrBatchName,
+      asrEngineModel,
       asyncTts: asyncTtsBundle.name,
       realtimeTts: realtimeTtsBundle.name,
       coreBridge: coreName,
@@ -300,9 +343,10 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
 function tencentEndpoint(wsUrl: string): string {
   try {
     const url = new URL(wsUrl);
-    return `${url.host}${url.pathname.replace(/\/$/, '')}`;
+    const prefix = url.protocol === 'ws:' ? 'ws://' : '';
+    return `${prefix}${url.host}${url.pathname.replace(/\/$/, '')}`;
   } catch {
-    return wsUrl.replace(/^wss?:\/\//, '').replace(/\/$/, '');
+    return wsUrl.replace(/^wss:\/\//, '').replace(/\/$/, '');
   }
 }
 
@@ -405,6 +449,7 @@ export function buildMemoryProviders(): ProviderBundle {
     active: {
       asr: 'mock',
       asrBatch: 'mock',
+      asrEngineModel: null,
       asyncTts: 'mock',
       realtimeTts: 'mock',
       coreBridge: 'mock',

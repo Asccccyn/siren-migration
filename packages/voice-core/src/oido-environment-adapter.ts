@@ -29,6 +29,8 @@ interface OidoEnvironmentResponse {
   analysis_id?: string;
   state?: string;
   environment?: {
+    method?: string;
+    model_version?: string;
     events?: Array<{
       cls?: string;
       start_ms?: number;
@@ -184,9 +186,16 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
           uncertainty
         });
       }
-      // 正常消费完结果：立即删除短期环境资产与解码变体，绝不落成长期资产
+      // 正常消费完结果：立即删除短期环境资产与解码变体，绝不落成长期资产；
+      // O 侧独立保留 TTL 内的无原音证据摘要，同时把方法/模型版本完整交付给 S/E（R09）
       await deleteTempAudio();
-      return { analysisId: createdAnalysisId, events };
+      return {
+        analysisId: createdAnalysisId,
+        events,
+        ...(typeof body.environment.method === 'string' && body.environment.method ? { method: body.environment.method } : {}),
+        ...(typeof body.environment.model_version === 'string' && body.environment.model_version ? { modelVersion: body.environment.model_version } : {}),
+        rawAudioPurged: true
+      };
     } catch (error) {
       if (signal.aborted || mergedSignal.aborted) {
         await cancelAndPurge();

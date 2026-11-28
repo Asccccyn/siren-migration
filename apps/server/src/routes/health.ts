@@ -4,7 +4,15 @@ import type { PendingTtsJobView } from '@siren/voice-core';
 
 export interface HealthDeps {
   version: string;
-  providers: { asr: string; asyncTts: string; realtimeTts: string; coreBridge: string; storage: string };
+  providers: {
+    asr: string;
+    asrBatch?: string | null;
+    asrEngineModel?: string | null;
+    asyncTts: string;
+    realtimeTts: string;
+    coreBridge: string;
+    storage: string;
+  };
   fillerEnabled: boolean;
   activeCalls: () => number;
   uptimeStart: number;

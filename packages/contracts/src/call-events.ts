@@ -40,6 +40,8 @@ export interface EnvironmentSoundEvent {
   class: string;
   /** 事件实际发生时间（明确时区的时间戳）；不是汇总时间 */
   at: string;
+  /** 事件结束时间（有界区间时携带） */
+  end_at?: string;
   /** 持续（背景）还是短促 */
   duration: 'continuous' | 'short';
   uncertainty: 'low' | 'medium' | 'high';
@@ -49,6 +51,15 @@ export interface EnvironmentObservation {
   observation_id: string;
   analysis_id: string;
   version: number;
+  /** 采集代次（与 O 作用域对齐） */
+  capture_id?: string;
+  /** 证据来源与模型版本（R09：原音清理后仍可追溯方法、模型版本与去原音事实） */
+  source?: {
+    provider: string;
+    method?: string;
+    model_version?: string;
+    raw_audio_purged?: boolean;
+  };
   /** 来源音频窗口（发生时间范围） */
   window: { from: string; to: string };
   events: EnvironmentSoundEvent[];
@@ -56,6 +67,8 @@ export interface EnvironmentObservation {
   coverage: { analyzed_s: number; gaps: Array<{ from: string; to: string; reason: string }> };
   /** 可能受自身播放污染 */
   possibly_contaminated: boolean;
+  /** 自身播放重叠占比（0..1） */
+  contamination_ratio?: number;
   expires_at: string;
 }
 
