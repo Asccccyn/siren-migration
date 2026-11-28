@@ -7,6 +7,7 @@ import {
   float32ToPcm16,
   pcm16ToFloat32,
   pcmDurationMs,
+  Pcm16Framer,
   wavDurationMs
 } from '@siren/audio';
 
@@ -42,5 +43,56 @@ describe('audio 包', () => {
 
   it('MP3 时长估算', () => {
     expect(estimateMp3DurationMs(6000, 48)).toBe(1000);
+  });
+});
+
+describe('Pcm16Framer（网络块边界 ≠ 音频帧）', () => {
+  // 24k 下 20ms = 480 采样 = 960 字节一帧；16k 下 = 320 采样 = 640 字节
+  const setup = (): { frames: Array<{ bytes: number; rate: number }>; chunks: Buffer[]; framer: Pcm16Framer } => {
+    const frames: Array<{ bytes: number; rate: number }> = [];
+    const chunks: Buffer[] = [];
+    const framer = new Pcm16Framer(20, 24000, (frame, rate) => {
+      frames.push({ bytes: frame.length, rate });
+      chunks.push(Buffer.from(frame));
+    });
+    return { frames, chunks, framer };
+  };
+  const ramp = (length: number): Buffer => Buffer.from(Array.from({ length }, (_, i) => i % 251));
+
+  it('任意块边界攒成 20ms 帧，攒够即发，尾量最后补齐，内容不丢不重', () => {
+    const { frames, chunks, framer } = setup();
+    const input = [1000, 500, 300, 2000].map(ramp);
+    for (const chunk of input) framer.push(chunk);
+    expect(frames).toEqual([{ bytes: 960, rate: 24000 }, { bytes: 960, rate: 24000 }, { bytes: 960, rate: 24000 }]);
+    const source = Buffer.concat(input);
+    framer.flush();
+    expect(frames[3]).toEqual({ bytes: source.length - 2880, rate: 24000 });
+    expect(Buffer.concat(chunks).equals(source)).toBe(true);
+    expect(framer.emittedSamples).toBe(source.length / 2);
+  });
+
+  it('半个采样点（奇数字节）留在尾部等下一块补齐；孤立尾字节丢弃', () => {
+    const { frames, chunks, framer } = setup();
+    const first = ramp(961);
+    framer.push(first);
+    expect(frames).toEqual([{ bytes: 960, rate: 24000 }]);
+    framer.push(Buffer.from([0xab]));
+    expect(frames.length).toBe(1); // 2 字节不足一帧，继续攒
+    framer.flush();
+    expect(frames[1]).toEqual({ bytes: 2, rate: 24000 });
+    expect([...chunks[1]!]).toEqual([first[960], 0xab]); // 帧按完整采样点切，没有错位
+    const emitted = framer.emittedSamples;
+    framer.push(Buffer.from([0x01, 0x02, 0x03]));
+    framer.flush();
+    expect(framer.emittedSamples - emitted).toBe(1); // 只有 1 个完整采样点，孤立的 0x03 丢弃
+  });
+
+  it('采样率切换：上一采样率的尾量先按原采样率发完，再按新帧长继续', () => {
+    const { frames, framer } = setup();
+    framer.push(ramp(500), 24000);
+    framer.push(ramp(1000), 16000);
+    expect(framer.sampleRate).toBe(16000);
+    framer.flush();
+    expect(frames).toEqual([{ bytes: 500, rate: 24000 }, { bytes: 640, rate: 16000 }, { bytes: 360, rate: 16000 }]);
   });
 });

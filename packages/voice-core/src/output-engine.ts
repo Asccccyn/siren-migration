@@ -8,25 +8,29 @@
  *   新回复永远排在旧回复未播内容之后；
  * - 普通插话不经过这里取消任何东西；只有明确舍弃、挂断、不可恢复故障才真取消；
  * - "模型完成 / TTS 流结束 / 片段实际播完 / 回复全部应播片段终结 / 电话结束"分别记录。
+ *
+ * 本文件负责模型流读取与回复计划的收口；片段合成调度、播放回执投影、等待音门禁
+ * 分别在 SegmentSynthesizer、PlaybackReceipts、FillerGate。
  */
 import type { CoreBridge, CoreCallTrigger, CorePlaybackReport, CoreTurnInput } from '@siren/core-bridge';
 import { CoreBridgeError } from '@siren/core-bridge';
-import type { CallSegmentPlayback, ModelExecState, ServerWsMessage, TtsCompleteness, TtsProvider, VoiceProfile, VoiceStyle } from '@siren/contracts';
-import { ProviderError, REALTIME_OUTPUT_SAMPLE_RATE } from '@siren/contracts';
-import { chunkPcm16, pcmDurationMs, samplesForDuration } from '@siren/audio';
+import type { CallSegmentPlayback, ModelExecState, ServerWsMessage, VoiceProfile, VoiceStyle } from '@siren/contracts';
+import type { TtsProvider } from '@siren/contracts';
 import { errorFields, LatencyTracker, type Logger } from '@siren/telemetry';
 import type { SirenConfig } from './config.ts';
 import { resolveStyle } from './emotion.ts';
-import { emotionToFillerCategory } from './emotion.ts';
 import type { FillerManager } from './filler-manager.ts';
-import { CallOutputQueue, isTerminalPlayback, newAttemptId, ResponsePlan, type OutputSegment } from './output-plan.ts';
+import { FillerGate } from './filler-gate.ts';
+import { CallOutputQueue, ResponsePlan, type PcmFrameHeader } from './output-plan.ts';
+import { PlaybackReceipts, type PlaybackReceiptMessage } from './playback-receipts.ts';
+import { SegmentSynthesizer } from './segment-synthesizer.ts';
 import { SentenceSplitter } from './sentence-splitter.ts';
 import { normalizeTtsScript } from './tts-script.ts';
 
 export interface OutputEnginePort {
   sendJson(message: ServerWsMessage): void;
   /** 返回 false=连接已不可写（会话将按背压故障收口） */
-  sendPcm(header: { response_id: string; segment_id: string; sequence: number; attempt_id: string; rate: number; bytes: number }, audio: Buffer): boolean;
+  sendPcm(header: PcmFrameHeader, audio: Buffer): boolean;
   /** 用户当前是否有未结束的回合（filler 门禁：发言权不在char时不插等待音） */
   userInputOpen(): boolean;
   onModelState(state: ModelExecState, responseId?: string): void;
@@ -67,29 +71,52 @@ export class OutputEngine {
   private readonly log: Logger;
   private readonly queue = new CallOutputQueue();
   private readonly readers = new Map<string, Reader>();
-  private readonly segmentCancels = new Map<string, AbortController>();
-  private readonly receiptTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly work = new Set<Promise<unknown>>();
-  /** 已下发片段的 PCM（回复音频留档用；有界，超过上限后停止保留并标记留档不完整） */
-  readonly replyFrames = new Map<string, Buffer[]>();
   /** 各回复的延迟打点器（规范第 39 节口径：等待音与正文首音分开计） */
   private readonly metrics = new Map<string, LatencyTracker>();
-  private retainedBytes = 0;
-  private readonly retainLimitBytes: number;
   private readonly style: VoiceStyle;
-  private pumping = false;
   private active = true;
-  /** 最近一次客户端回执的未播水位 + 此后已下发的音频时长 */
-  private reportedUnplayedMs = 0;
-  private sentSinceReportMs = 0;
-  private budgetHold = false;
-  private budgetWaiters: Array<() => void> = [];
+  private readonly receipts: PlaybackReceipts;
+  private readonly synth: SegmentSynthesizer;
+  private readonly fillerGate: FillerGate;
 
   constructor(private readonly deps: OutputEngineDeps) {
     this.log = deps.logger.child({ component: 'output-engine', call_id: deps.callId });
     this.style = resolveStyle(deps.profile);
-    // 单条回复最多保留 5 分钟 24k PCM16（约 14 MB）用于留档
-    this.retainLimitBytes = REALTIME_OUTPUT_SAMPLE_RATE * 2 * 300;
+    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (plan) => this.settlePlan(plan));
+    this.synth = new SegmentSynthesizer({
+      callId: deps.callId,
+      profile: deps.profile,
+      style: this.style,
+      tts: deps.tts,
+      synthesize: deps.synthesize,
+      output: deps.realtime.output,
+      log: this.log,
+      queue: this.queue,
+      isActive: () => this.active,
+      metricsOf: (responseId) => this.metrics.get(responseId),
+      port: {
+        sendJson: (message) => deps.port.sendJson(message),
+        sendPcm: (header, audio) => deps.port.sendPcm(header, audio),
+        onContentAudio: (responseId) => this.fillerGate.cancel(responseId),
+        onSegmentDelivered: (plan, segment) => this.receipts.arm(plan, segment),
+        onSegmentSettled: (plan) => this.settlePlan(plan)
+      }
+    });
+    this.fillerGate = new FillerGate(this.log, deps.fillers, deps.fillerDelayMs, this.queue, deps.profile.id, this.style.emotion, {
+      isActive: () => this.active,
+      userInputOpen: () => deps.port.userInputOpen(),
+      sendJson: (message) => deps.port.sendJson(message),
+      sendPcm: (header, audio) => deps.port.sendPcm(header, audio),
+      onPlayed: (responseId) => {
+        const metrics = this.metrics.get(responseId);
+        metrics?.mark('audio_play_request');
+        metrics?.setFillerPlayed();
+      },
+      onSegmentSent: (plan, segment, audioMs) => {
+        this.synth.noteSentAudio(audioMs);
+        this.receipts.arm(plan, segment);
+      }
+    });
   }
 
   /** 本通话发起的模型执行是否仍在进行 */
@@ -104,7 +131,12 @@ export class OutputEngine {
 
   /** 估算的客户端未播水位（ms）：客户端回执 + 回执之后新下发的音频 */
   get unplayedMs(): number {
-    return this.reportedUnplayedMs + this.sentSinceReportMs;
+    return this.synth.unplayedMs;
+  }
+
+  /** 已下发片段的 PCM（回复音频留档用） */
+  get replyFrames(): Map<string, Buffer[]> {
+    return this.synth.replyFrames;
   }
 
   /** 最近一条仍有未播内容的回复（明确舍弃的默认目标） */
@@ -154,8 +186,9 @@ export class OutputEngine {
     this.readers.set(params.turnId, reader);
     const run = this.readModelStream(plan, params.turnId, params);
     reader.settlePromise = run;
-    this.track(run);
-    this.scheduleFiller(plan.responseId);
+    // 读取器自身不向调用方返回结果；finally 里的收口若抛出只记日志，不留未处理的拒绝
+    void run.catch((error) => this.log.warn('reply_reader_crashed', errorFields(error)));
+    this.fillerGate.schedule(plan.responseId);
     return plan;
   }
 
@@ -202,14 +235,14 @@ export class OutputEngine {
         message: 'core reply failed; text preserved'
       });
       this.log.warn('reply_generation_failed', { ...errorFields(error), stage: 'core', turn_id: turnId, received_len: received.length });
-      this.cancelFiller(turnId); // 模型流出错：不会再有正文首音
+      this.fillerGate.cancel(turnId); // 模型流出错：不会再有正文首音
     } finally {
       // 被取消的读取：已收到的原文仍要留在计划里（通话终结时话轮按 interrupted 落库，文字不丢）
       if (!plan.textClosed && received && !plan.text) plan.text = received;
       this.readers.delete(turnId);
       if (this.readers.size === 0) this.deps.port.onModelState('idle');
       this.settlePlan(plan);
-      this.pump();
+      this.synth.requestPump();
     }
   }
 
@@ -242,7 +275,7 @@ export class OutputEngine {
   private async addContentSegment(plan: ResponsePlan, turnId: string, text: string, metrics: LatencyTracker): Promise<void> {
     // 有界：待合成片段积压到上限时才暂停读流（正常回复远达不到，这是资源边界不是播放背压）
     while (this.active && plan.segments.filter((segment) => segment.state === 'pending' || segment.state === 'synthesizing').length >= this.deps.realtime.segments.maxPending) {
-      await this.waitForBudget();
+      await this.synth.waitForBudget();
     }
     if (!this.active || plan.state === 'terminal') return;
     if (text.length > this.deps.realtime.output.segmentMaxInputChars) {
@@ -260,273 +293,33 @@ export class OutputEngine {
       this.log.info('tts_tags_unsupported', { response_id: plan.responseId, tags: script.unknownTags.length });
     }
     metrics.mark('first_sentence_ready');
-    this.pump();
-  }
-
-  // -------------------------------------------------------------------------
-  // 合成调度（按 plan 顺序，一次一个片段）
-  // -------------------------------------------------------------------------
-
-  requestPump(): void {
-    this.pump();
-  }
-
-  private pump(): void {
-    if (this.pumping || !this.active) return;
-    this.pumping = true;
-    this.track(
-      (async () => {
-        try {
-          while (this.active) {
-            const plan = this.queue.nextWithWork();
-            const segment = plan?.nextPending();
-            if (!plan || !segment) return;
-            while (this.active && !this.admissionAllowed()) await this.waitForBudget();
-            if (!this.active) return;
-            await this.synthesizeSegment(plan, segment);
-          }
-        } catch (error) {
-          this.log.error('output_pump_failed', errorFields(error));
-        } finally {
-          this.pumping = false;
-          // 等待预算期间可能又有新片段/新回复进入
-          if (this.active && this.queue.nextWithWork()?.nextPending()) void this.pump();
-        }
-      })()
-    );
-  }
-
-  /** 准入：客户端未播水位达到高水位后不再启动新的合成，回落到低水位才恢复 */
-  private admissionAllowed(): boolean {
-    const { pcmHighWaterMs, pcmLowWaterMs } = this.deps.realtime.output;
-    if (this.budgetHold) {
-      if (this.unplayedMs > pcmLowWaterMs) return false;
-      this.budgetHold = false;
-    }
-    if (this.unplayedMs >= pcmHighWaterMs) {
-      if (!this.budgetHold) this.log.info('output_backpressure', { unplayed_ms: this.unplayedMs, high_water_ms: pcmHighWaterMs });
-      this.budgetHold = true;
-      return false;
-    }
-    return true;
-  }
-
-  private waitForBudget(): Promise<void> {
-    return new Promise((resolve) => this.budgetWaiters.push(resolve));
-  }
-
-  private notifyBudget(): void {
-    for (const waiter of this.budgetWaiters.splice(0)) waiter();
-  }
-
-  private async synthesizeSegment(plan: ResponsePlan, segment: OutputSegment): Promise<void> {
-    segment.attempts += 1;
-    const attemptId = newAttemptId();
-    const controller = new AbortController();
-    this.segmentCancels.set(segment.segmentId, controller);
-    segment.state = 'synthesizing';
-    segment.attemptId = attemptId;
-    // 同 provider 的有限重试：首次走流式，未出声即失败时第二次走整段合成
-    const mode = segment.attempts === 1 ? 'stream' : 'batch';
-    const request = {
-      text: segment.text,
-      ...(segment.ttsScript !== null && segment.ttsScript !== segment.text ? { ttsScript: segment.ttsScript } : {}),
-      profile: this.deps.profile,
-      style: segment.direction ? { ...this.style, direction: segment.direction } : this.style,
-      format: 'pcm' as const,
-      sampleRate: REALTIME_OUTPUT_SAMPLE_RATE,
-      language: this.deps.profile.language
-    };
-    let sentSamples = 0;
-    let sequence = 0;
-    let finish: TtsCompleteness | null = null;
-    // 采样率全链路保留（P0-7）：pcm 头带每块音频的真实采样率，游标单位是该采样率下的采样帧
-    let rate = REALTIME_OUTPUT_SAMPLE_RATE;
-    let frameBytes = samplesForDuration(rate, 20) * 2;
-    let carry: Buffer = Buffer.alloc(0);
-    const emit = (audio: Buffer): void => {
-      if (audio.length === 0) return;
-      this.deps.port.sendPcm(
-        { response_id: plan.responseId, segment_id: segment.segmentId, sequence: sequence++, attempt_id: attemptId, rate, bytes: audio.length },
-        audio
-      );
-      const metrics = this.metrics.get(plan.responseId);
-      if (segment.kind === 'filler') {
-        // 等待音只计历史首音口径（audio_play_request），不占正文首音
-        metrics?.mark('audio_play_request');
-        metrics?.setFillerPlayed();
-      } else if (sentSamples === 0) {
-        metrics?.mark('content_audio_play_request');
-        metrics?.mark('audio_play_request');
-      }
-      sentSamples += audio.length >> 1;
-      // B6：正文首音到达 = 取消挂起的等待音（不是正文文本到达——等待音要盖的正是首音延迟）
-      if (segment.kind === 'content') this.cancelFiller(plan.responseId);
-      this.retain(plan.responseId, segment.segmentId, audio);
-    };
-    // 网络块边界不等于音频帧：攒够 20ms 再发，尾量最后补齐
-    const push = (audio: Buffer): void => {
-      if (audio.length === 0) return;
-      carry = carry.length === 0 ? audio : Buffer.concat([carry, audio]);
-      while (carry.length >= frameBytes) {
-        emit(carry.subarray(0, frameBytes));
-        carry = carry.subarray(frameBytes);
-      }
-    };
-    const setRate = (nextRate: number): void => {
-      if (nextRate === rate || !(nextRate > 0)) return;
-      emit(carry); // 换采样率：先把上一采样率的尾量发完
-      carry = Buffer.alloc(0);
-      rate = nextRate;
-      frameBytes = samplesForDuration(rate, 20) * 2;
-    };
-    try {
-      await this.deps.synthesize(this.deps.callId, controller.signal, async (signal) => {
-        const metrics = this.metrics.get(plan.responseId);
-        if (mode === 'stream') {
-          for await (const chunk of this.deps.tts.synthesizeStream(request, signal)) {
-            if (chunk.finish) finish = chunk.finish.completeness;
-            metrics?.mark('tts_first_chunk');
-            setRate(chunk.sampleRate);
-            push(chunk.audio);
-          }
-        } else {
-          const result = await this.deps.tts.synthesize(request, signal);
-          finish = result.completeness ?? 'unconfirmed';
-          setRate(result.sampleRate);
-          for (const frame of chunkPcm16(result.audio, samplesForDuration(result.sampleRate, 20))) push(frame);
-        }
-        emit(carry);
-      });
-      segment.sentSamples = sentSamples;
-      if (!this.active || plan.state === 'terminal') {
-        segment.state = 'cancelled';
-        segment.playback.state = 'cancelled';
-        return;
-      }
-      if (sentSamples === 0) throw new ProviderError('tts_failed', 'output-engine', 'tts produced no audio');
-      segment.state = 'sent';
-      segment.totalSamples = sentSamples;
-      segment.sampleRate = rate;
-      segment.completeness = finish ?? 'unconfirmed';
-      segment.playback.attemptId = attemptId;
-      segment.playback.state = 'sent';
-      this.sentSinceReportMs += pcmDurationMs(sentSamples * 2, rate);
-      this.deps.port.sendJson({
-        t: 'segment_end',
-        response_id: plan.responseId,
-        segment_id: segment.segmentId,
-        attempt_id: attemptId,
-        total_samples: sentSamples,
-        completeness: segment.completeness
-      });
-      this.armReceiptWatchdog(plan, segment);
-    } catch (error) {
-      if (controller.signal.aborted || !this.active) {
-        segment.state = 'cancelled';
-        segment.playback.state = 'cancelled';
-      } else if (sentSamples === 0 && segment.attempts < 2) {
-        // 未出声的片段：换 attempt 重试一次，只播一份
-        this.log.warn('tts_attempt_failed_retry', { ...errorFields(error), segment_id: segment.segmentId, attempt: segment.attempts });
-        segment.state = 'pending';
-        segment.attemptId = null;
-      } else {
-        segment.state = 'failed';
-        segment.failure = { code: errorCode(error), prefixValid: sentSamples > 0 };
-        segment.sentSamples = sentSamples;
-        segment.totalSamples = sentSamples > 0 ? sentSamples : null;
-        segment.sampleRate = sentSamples > 0 ? rate : null;
-        segment.playback.attemptId = sentSamples > 0 ? attemptId : null;
-        segment.playback.state = sentSamples > 0 ? 'sent' : 'failed';
-        if (sentSamples > 0) this.sentSinceReportMs += pcmDurationMs(sentSamples * 2, rate);
-        this.deps.port.sendJson({
-          t: 'segment_failed',
-          response_id: plan.responseId,
-          segment_id: segment.segmentId,
-          attempt_id: sentSamples > 0 ? attemptId : null,
-          code: segment.failure.code,
-          played_prefix_valid: sentSamples > 0
-        });
-        if (sentSamples > 0) this.armReceiptWatchdog(plan, segment);
-        this.log.warn('tts_segment_failed', { ...errorFields(error), segment_id: segment.segmentId, sent_samples: sentSamples });
-      }
-    } finally {
-      this.segmentCancels.delete(segment.segmentId);
-      this.settlePlan(plan);
-    }
-  }
-
-  /** 客户端始终不回执时不能永远占着输出队列：超过"音频时长 + 无进展期限"后记为 unknown */
-  private armReceiptWatchdog(plan: ResponsePlan, segment: OutputSegment): void {
-    const audioMs = pcmDurationMs(segment.sentSamples * 2, segment.sampleRate ?? REALTIME_OUTPUT_SAMPLE_RATE);
-    const timer = setTimeout(() => {
-      this.receiptTimers.delete(segment.segmentId);
-      if (segment.playback.state === 'sent') {
-        segment.playback.state = 'unknown';
-        this.log.warn('playback_receipt_missing', { segment_id: segment.segmentId });
-        this.settlePlan(plan);
-      }
-    }, audioMs + this.deps.realtime.playbackNoProgressMs * 2);
-    timer.unref?.();
-    this.receiptTimers.set(segment.segmentId, timer);
+    this.synth.requestPump();
   }
 
   // -------------------------------------------------------------------------
   // 播放回执（客户端持有真实设备事实；这里只保存投影：单调、幂等、按尝试归属）
   // -------------------------------------------------------------------------
 
-  onPlaybackProgress(message: { response_id: string; segment_id: string; attempt_id: string; played_samples: number; unplayed_ms: number }): void {
-    this.reportedUnplayedMs = message.unplayed_ms;
-    this.sentSinceReportMs = 0;
-    this.notifyBudget();
-    const segment = this.findSegment(message.response_id, message.segment_id);
-    if (!segment || segment.attemptId !== message.attempt_id || isTerminalPlayback(segment.playback.state)) return;
-    if (message.played_samples <= segment.playback.playedSamples) return; // 倒退/重复回执不覆盖新事实
-    segment.playback.playedSamples = Math.min(message.played_samples, segment.totalSamples ?? message.played_samples);
+  onPlaybackProgress(message: PlaybackReceiptMessage & { unplayed_ms: number }): void {
+    this.synth.noteUnplayedLevel(message.unplayed_ms);
+    this.receipts.progress(message);
   }
 
-  /** 已下发、可以接收播放回执的片段：正常下发的，或失败但前缀有效的 */
-  private playableSegment(responseId: string, segmentId: string): { plan: ResponsePlan; segment: OutputSegment } | null {
-    const plan = this.queue.get(responseId);
-    const segment = this.findSegment(responseId, segmentId);
-    if (!plan || !segment) return null;
-    const playable = segment.state === 'sent' || (segment.state === 'failed' && segment.failure?.prefixValid === true);
-    return playable && isTerminalPlayback(segment.playback.state) === false ? { plan, segment } : null;
+  onPlaybackDrained(message: PlaybackReceiptMessage): void {
+    this.receipts.drained(message);
   }
 
-  onPlaybackDrained(message: { response_id: string; segment_id: string; attempt_id: string; played_samples: number }): void {
-    const located = this.playableSegment(message.response_id, message.segment_id);
-    if (!located || located.segment.attemptId !== message.attempt_id) return;
-    const { plan, segment } = located;
-    this.clearReceiptWatchdog(segment.segmentId);
-    segment.playback.playedSamples = Math.max(segment.playback.playedSamples, message.played_samples);
-    // 真正播完：片段完整结束且应有采样帧全部被实际消费者消费。
-    // 失败片段的有效前缀被消费完只是"听了一部分"（人工 stop / 截断 / 提前结束都不是 drained）
-    segment.playback.state =
-      segment.state === 'sent' && segment.totalSamples !== null && message.played_samples >= segment.totalSamples ? 'drained' : 'partial';
-    this.settlePlan(plan);
-  }
-
-  onPlaybackFailed(message: { response_id: string; segment_id: string; attempt_id: string | null; played_samples: number }): void {
-    const located = this.playableSegment(message.response_id, message.segment_id);
-    if (!located) return;
-    const { plan, segment } = located;
-    if (message.attempt_id !== null && segment.attemptId !== message.attempt_id) return;
-    this.clearReceiptWatchdog(segment.segmentId);
-    segment.playback.playedSamples = Math.max(segment.playback.playedSamples, message.played_samples);
-    segment.playback.state = 'failed';
-    this.settlePlan(plan);
+  onPlaybackFailed(message: PlaybackReceiptMessage): void {
+    this.receipts.failed(message);
   }
 
   /** 明确舍弃：只终结目标回复的音频输出计划，不取消模型执行、不影响其他回复 */
   discardResponse(responseId: string, reason: string): ResponsePlan | null {
     const plan = this.queue.get(responseId);
     if (!plan || plan.state === 'terminal') return null;
-    for (const segment of plan.terminate('discarded')) {
-      this.segmentCancels.get(segment.segmentId)?.abort();
-    }
-    for (const segment of plan.segments) this.clearReceiptWatchdog(segment.segmentId);
-    this.cancelFiller(responseId);
+    for (const segment of plan.terminate('discarded')) this.synth.abortSegment(segment.segmentId);
+    this.receipts.clearFor(plan);
+    this.fillerGate.cancel(responseId);
     plan.endAnnounced = true;
     this.deps.port.sendJson({ t: 'output_discarded', response_id: responseId, reason });
     this.deps.port.sendJson({
@@ -547,21 +340,17 @@ export class OutputEngine {
       reader.controller.abort();
       void this.deps.core.cancel(turnId).catch(() => undefined);
     }
-    for (const plan of this.queue.all()) {
-      plan.terminate('cancelled');
-      this.cancelFiller(plan.responseId);
-    }
-    for (const controller of this.segmentCancels.values()) controller.abort();
-    for (const timer of this.receiptTimers.values()) clearTimeout(timer);
-    this.receiptTimers.clear();
+    for (const plan of this.queue.all()) plan.terminate('cancelled');
+    this.fillerGate.dispose();
+    this.receipts.clearAll();
     this.metrics.clear();
-    this.notifyBudget();
+    this.synth.dispose();
     // 模型流读取已取消：正常情况下宿主请求随之中止。收敛为有界等待——对端若不响应取消，
     // 通话收尾不能被它无限拖住（读取器已被标记取消，迟到的文字不会再推进任何状态）
     const readers = [...this.readers.values()].map((reader) => reader.settlePromise);
     await Promise.race([Promise.allSettled(readers), new Promise((resolve) => setTimeout(resolve, READER_SHUTDOWN_BOUND_MS))]);
     // 合成与音频保存必须等到真正退出（推理槽在那之前不释放）
-    await Promise.allSettled([...this.work].filter((work) => !readers.includes(work)));
+    await this.synth.settled();
     // 通话终结时仍未收口的回复：把它们的终态交给会话（已提交的话轮要落库，不能随连接消失）
     for (const plan of this.queue.all()) {
       // 通话终结：已下发的音频（哪怕只合成了一部分）照常留档
@@ -587,127 +376,19 @@ export class OutputEngine {
     const termination = plan.settle();
     if (termination === null) return;
     plan.endAnnounced = true;
-    const state = termination;
     this.deps.port.sendJson({
       t: 'output_end',
       response_id: plan.responseId,
-      state,
+      state: termination,
       unplayed_segments: plan.segments.filter((segment) => segment.playback.state !== 'drained').length
     });
     this.deps.port.onQueueMaybeEmpty();
     this.deps.port.onResponseSettled?.(plan);
   }
-
-  private retain(responseId: string, segmentId: string, audio: Buffer): void {
-    if (this.retainedBytes >= this.retainLimitBytes) return;
-    let frames = this.replyFrames.get(segmentId);
-    if (!frames) {
-      frames = [];
-      this.replyFrames.set(segmentId, frames);
-    }
-    frames.push(audio);
-    this.retainedBytes += audio.length;
-  }
-
-  // -------------------------------------------------------------------------
-  // filler（等待音）：同一下行路径、同一发言权门禁，不另开输出通道
-  // -------------------------------------------------------------------------
-
-  private readonly fillerTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-  /** 回复开始等待首音时安排一次延迟 filler；正文首音、用户开口或收尾时取消 */
-  scheduleFiller(responseId: string): void {
-    if (!this.deps.fillers.available || this.fillerTimers.has(responseId)) return;
-    const timer = setTimeout(() => {
-      this.fillerTimers.delete(responseId);
-      this.playFiller(responseId);
-    }, this.deps.fillerDelayMs);
-    timer.unref?.();
-    this.fillerTimers.set(responseId, timer);
-  }
-
-  cancelFiller(responseId: string): void {
-    const timer = this.fillerTimers.get(responseId);
-    if (timer) {
-      clearTimeout(timer);
-      this.fillerTimers.delete(responseId);
-    }
-  }
-
-  private playFiller(responseId: string): void {
-    const plan = this.queue.get(responseId);
-    if (!plan || !this.active || plan.state === 'terminal') return;
-    // 发言权不在char（她在说/在想），或已经有任何音频出声：不插。
-    // 注意不能要求"队列为空"——等待音正是在首段合成期间才需要
-    if (this.deps.port.userInputOpen() || this.queue.hasSentAudio) return;
-    if (plan.segments.some((segment) => segment.sentSamples > 0)) return;
-    const frames = this.deps.fillers.pickFrames(this.deps.profile.id, emotionToFillerCategory(this.style.emotion));
-    if (!frames || frames.length === 0) return;
-    const filler = plan.insertFiller({ ttsScript: '', direction: null });
-    const attemptId = newAttemptId();
-    filler.state = 'sent';
-    filler.attempts = 1;
-    filler.attemptId = attemptId;
-    filler.completeness = 'complete';
-    let sequence = 0;
-    let samples = 0;
-    for (const frame of frames) {
-      this.deps.port.sendPcm(
-        { response_id: responseId, segment_id: filler.segmentId, sequence: sequence++, attempt_id: attemptId, rate: REALTIME_OUTPUT_SAMPLE_RATE, bytes: frame.length },
-        frame
-      );
-      samples += frame.length >> 1;
-    }
-    // 等待音只计历史首音口径（audio_play_request），不占正文首音
-    this.metrics.get(responseId)?.mark('audio_play_request');
-    this.metrics.get(responseId)?.setFillerPlayed();
-    filler.sentSamples = samples;
-    filler.totalSamples = samples;
-    filler.sampleRate = REALTIME_OUTPUT_SAMPLE_RATE;
-    filler.playback.attemptId = attemptId;
-    filler.playback.state = 'sent';
-    this.sentSinceReportMs += pcmDurationMs(samples * 2, REALTIME_OUTPUT_SAMPLE_RATE);
-    this.deps.port.sendJson({
-      t: 'segment_end',
-      response_id: responseId,
-      segment_id: filler.segmentId,
-      attempt_id: attemptId,
-      total_samples: samples,
-      completeness: 'complete'
-    });
-    this.armReceiptWatchdog(plan, filler);
-    this.log.info('filler_played', { response_id: responseId });
-  }
-
-  // -------------------------------------------------------------------------
-
-  private findSegment(responseId: string, segmentId: string): OutputSegment | undefined {
-    return this.queue.get(responseId)?.segments.find((segment) => segment.segmentId === segmentId);
-  }
-
-  private clearReceiptWatchdog(segmentId: string): void {
-    const timer = this.receiptTimers.get(segmentId);
-    if (timer) clearTimeout(timer);
-    this.receiptTimers.delete(segmentId);
-  }
-
-  private track(work: Promise<unknown>): void {
-    this.work.add(work);
-    void work.then(
-      () => this.work.delete(work),
-      () => this.work.delete(work)
-    );
-  }
-}
-
-function errorCode(error: unknown): string {
-  if (error instanceof ProviderError) return error.code;
-  if (error instanceof CoreBridgeError) return error.code;
-  return 'tts_failed';
 }
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export { isTerminalPlayback };
+export { isTerminalPlayback } from './output-plan.ts';

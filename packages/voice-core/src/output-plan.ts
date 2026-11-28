@@ -11,6 +11,16 @@ import type { CallSegmentPlayback, SegmentPlaybackState, TtsCompleteness } from 
 export type SegmentState = 'pending' | 'synthesizing' | 'sent' | 'failed' | 'cancelled';
 export type ResponseTermination = 'completed' | 'partial_failed' | 'discarded' | 'cancelled';
 
+/** 下行 PCM 帧头：紧随一个二进制帧；rate 为该帧的真实采样率（游标单位=该采样率下的采样帧） */
+export interface PcmFrameHeader {
+  response_id: string;
+  segment_id: string;
+  sequence: number;
+  attempt_id: string;
+  rate: number;
+  bytes: number;
+}
+
 export interface OutputSegment {
   sequence: number;
   segmentId: string;

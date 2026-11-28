@@ -34,6 +34,7 @@ export { TtsScheduler, TtsCancelledError, TtsQueueTimeoutError, TtsRunTimeoutErr
 export type { TtsJobOptions, TtsJobSource, PendingTtsJobView } from './tts-scheduler.ts';
 export { CallSession } from './call-session.ts';
 export type { CallSessionDeps } from './call-session.ts';
+export type { CallUserAudioDeps } from './call-turn-ledger.ts';
 export { CallTurnRecorder, newTurnRecord } from './call-recorder.ts';
 export type { TurnOutcome, TurnRecord } from './call-recorder.ts';
 export { CallEventNotifier } from './call-events.ts';

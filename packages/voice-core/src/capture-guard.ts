@@ -12,6 +12,12 @@ import { PositionedAudio, type AudioSlice } from './positioned-audio.ts';
 
 export type CaptureRange = AudioSlice;
 
+/** 一帧上行音频覆盖的采样位置范围 [fromPos, toPos) */
+export interface CaptureFrameRange {
+  fromPos: number;
+  toPos: number;
+}
+
 export class CaptureGuard {
   private captureId: string | null = null;
   private readonly audio = new PositionedAudio();
@@ -45,7 +51,7 @@ export class CaptureGuard {
   }
 
   /** 上行帧到达：返回它覆盖的采样位置范围 [from, to) */
-  append(pcm: Buffer): { fromPos: number; toPos: number } {
+  append(pcm: Buffer): CaptureFrameRange {
     const range = this.audio.append(pcm, this.position);
     this.audio.trimBefore(this.position - this.preRollSamples());
     return range;
