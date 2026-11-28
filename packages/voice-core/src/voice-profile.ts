@@ -2,7 +2,7 @@
  * Voice Profile 加载器：data/voices/*.json 是音色档案来源（空音色可回退环境变量）。
  * 禁止把 Voice ID 写死在业务代码（规范第 8/47 节）。
  */
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ProviderError,
@@ -113,6 +113,26 @@ export class VoiceProfileRegistry {
     const existing = this.profiles.get(profile.id);
     const next: VoiceProfile = { ...profile, version: (existing?.version ?? profile.version ?? 0) + 1 };
     this.profiles.set(next.id, next);
+    return next;
+  }
+
+  /**
+   * 持久化声音档案到 config/voices/<id>.json（原子写回，重启后可复用）。
+   * 未通过 loadFromDir 绑定目录时只更新内存注册表。
+   */
+  async persist(profile: VoiceProfile): Promise<VoiceProfile> {
+    const validated = validateProfile(profile);
+    const next = this.upsert(validated);
+    if (this.dir) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(next.id)) {
+        throw new Error(`invalid voice profile id for persistence: ${next.id}`);
+      }
+      await mkdir(this.dir, { recursive: true });
+      const target = join(this.dir, `${next.id}.json`);
+      const tmp = join(this.dir, `.${next.id}.${process.pid}.${Date.now()}.tmp`);
+      await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+      await rename(tmp, target);
+    }
     return next;
   }
 }

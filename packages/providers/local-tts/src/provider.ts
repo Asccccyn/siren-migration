@@ -290,8 +290,8 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     } finally {
       signal?.removeEventListener('abort', sendCancel);
       if (signal?.aborted) sendCancel();
-      // 连接确实关闭（服务端已停止本会话的生成）之后迭代才结束
-      await this.closeAndWait(socket, () => closed, () => sawCancelled);
+      // 连接确实关闭（服务端已停止本会话的生成）之后迭代才结束；只有取消路径才需要等 cancelled 回执
+      await this.closeAndWait(socket, () => closed, () => sawCancelled, Boolean(signal?.aborted));
     }
   }
 
@@ -316,11 +316,11 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     return result.value;
   }
 
-  private async closeAndWait(socket: WebSocket, isClosed: () => boolean, sawCancelled: () => boolean): Promise<void> {
+  private async closeAndWait(socket: WebSocket, isClosed: () => boolean, sawCancelled: () => boolean, awaitCancel: boolean): Promise<void> {
     const timeoutMs = this.config.cancelTimeoutMs ?? 3000;
     const started = Date.now();
-    // 取消路径：优先等服务端的 cancelled 回执（推理已停止），再关连接
-    while (!isClosed() && !sawCancelled() && socket.readyState === WebSocket.OPEN && Date.now() - started < timeoutMs) {
+    // 仅在取消路径等待服务端的 cancelled 回执（推理已停止）；正常 done 直接关闭连接，不空等 3 秒
+    while (awaitCancel && !isClosed() && !sawCancelled() && socket.readyState === WebSocket.OPEN && Date.now() - started < timeoutMs) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     await new Promise<void>((resolve) => {

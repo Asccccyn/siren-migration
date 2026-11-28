@@ -63,9 +63,11 @@ export function buildSignedUrl(params: TencentSignParams, voiceId: string, nowS:
   // 字典序排序后的参数串参与签名
   const sorted = [...query.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const joined = sorted.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
-  const signText = `${params.endpoint}/${params.appId}?${joined}`;
+  const scheme = params.endpoint.startsWith('ws://') ? 'ws' : 'wss';
+  const endpoint = params.endpoint.replace(/^wss?:\/\//, '');
+  const signText = `${endpoint}/${params.appId}?${joined}`;
   const signature = createHmac('sha1', params.secretKey).update(signText).digest('base64');
-  return `wss://${signText}&signature=${encodeURIComponent(signature)}`;
+  return `${scheme}://${signText}&signature=${encodeURIComponent(signature)}`;
 }
 
 export function newVoiceId(): string {

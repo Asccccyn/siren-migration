@@ -203,8 +203,9 @@ class TencentAsrSession implements AsrStream {
       return;
     }
     if (!this.ready) {
-      this.ready = true; // 握手成功回执
-      return;
+      this.ready = true;
+      // 握手成功回执不含 result；若回执在 listener 挂载前已到，带 result 的帧必须正常处理，不能吞掉首帧
+      if (!message.result && message.final !== 1) return;
     }
     const result = message.result;
     if (result && typeof result.index === 'number' && typeof result.voice_text_str === 'string') {

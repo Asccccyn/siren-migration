@@ -153,6 +153,13 @@ export interface SirenConfig {
     /** 通话内主动发言：合格空闲多久开放一次机会（ms） */
     proactiveIdleMs: number;
   };
+  /** oído 环境观察服务（可选：同时配置 baseUrl、token 且 ENVIRONMENT_ENABLED=true 才启用） */
+  oido: {
+    baseUrl: string;
+    token: string;
+    principal: string;
+    waitMs: number;
+  };
   ws: {
     heartbeatIntervalMs: number;
     maxBufferedBytes: number;
@@ -376,6 +383,12 @@ function resolveRealtimeTunables(env: EnvSource) {
         ttlS: num(env, 'ENVIRONMENT_TTL_S', 60)
       },
       proactiveIdleMs: num(env, 'PROACTIVE_IDLE_MS', 20000)
+    },
+    oido: {
+      baseUrl: (env.OIDO_BASE_URL ?? '').trim(),
+      token: (env.OIDO_SIREN_AUTH_TOKEN ?? '').trim(),
+      principal: (env.OIDO_PRINCIPAL ?? 'siren').trim() || 'siren',
+      waitMs: num(env, 'OIDO_ENV_WAIT_MS', 4000)
     },
     ws: {
       heartbeatIntervalMs: 30000,

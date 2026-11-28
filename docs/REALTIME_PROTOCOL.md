@@ -1,83 +1,120 @@
-# Siren 实时协议 v2：关联输入与语音打断扩展
+# Siren 实时通话协议 v3
 
-协议号保持2。新客户端先协商voice_interrupt；未协商的旧客户端继续使用原start/end/abort手动流程。协商成功后不能用重复ready降级成无身份操作。
+协议版本为 `3`（`WS_PROTOCOL_VERSION = 3`），定义见 [websocket.ts](file:///Users/owner/Projects/siren/packages/contracts/src/websocket.ts)。
 
-## 建立与音频
+旧协议 v2 客户端不再兼容：握手 `ready.protocol !== 3` 或未声明 `continuous_capture: true`、`playback_cursor: true` 时，服务端立即下发 `{"t":"error","code":"unsupported_protocol",...}` 并以关闭码 `4008` 断开，绝不悄悄回落到旧的半双工取消语义。
 
-POST /v1/calls必填conversation_id，token冻结conversation/voice profile。WS为/ws/call/:callId?token=...。上行PCM16/16kHz/mono；下行PCM16默认24kHz，每帧rate为准。
+## 1. 五维独立状态模型
 
-关闭码：4001无效/吊销token、4002相同call重放、4004非法消息、4005背压、4006实际并发容量已满、4007客户端采集设备丢失（C09：蓝牙耳机拔出等track ended/devicechange，与用户主动挂断1000区分）。预签token不占活跃连接许可，createSession才检查并占位。
+v3 将 v2 中混在一起的单枚举 `state` 拆为五个互相独立的状态维度：
 
-## 协商与输入
+1. **通话生命周期（`CallLifecycle`）**：`idle | active | ending | ended | error`。整通电话的生死；迟到回调凭通话代次全部失效。
+2. **用户回合（`InputState`）**：`idle | speech | thinking_wait | explicit_wait | finalizing | committed | cancelled | failed`。代表一次最终交棒；多次停顿与多条 ASR 识别流可同属一个 `input_id`。
+3. **模型执行（`ModelExecState`）**：`idle | queued | running | finalizing`。权威在宿主 estómago；Siren 只持有本通话发起执行的投影。
+4. **输出计划（回复 → 片段 / attempt）**：每个 `response_id` 按句拆为有序片段 `segment_id`（`${response_id}:${sequence}`），每次合成尝试有独立 `attempt_id`；重试换 `attempt_id`，不换片段身份。模型流读取与播放完全解耦。
+5. **播放（客户端设备事实）**：客户端单播放器（AudioWorklet）持有真实播放游标（单位恒为输出采样帧，默认 24kHz），通过 `playback*` 帧上报，服务端只保存投影。
 
+## 2. 建立、音频与关闭码
+
+- `POST /v1/calls` 必填 `conversation_id`（可选 `hotwords[]`、`initiator`、`voice_profile`），签发短效 `token` 与 `/ws/call/:callId?token=...`。预签 token 不占并发槽，实际 WS 建立会话时占位。
+- **上行二进制帧**：PCM16 / 16kHz / mono，通话期间**持续发送**（包括char播放期间），服务端维护环形预录缓存（默认 1200ms），按客户端 `onset_pos` 补回起声前引导音（默认 300ms）后实时续接 ASR，零重复、零漏帧。
+- **下行二进制帧**：PCM16 / 24kHz / mono（每帧真实采样率以紧邻前一条 `pcm` JSON 头为准），每帧 20ms。
+- **关闭码**：
+  - `1000`：正常结束（用户硬挂断或模型软结束 linger 到期）
+  - `4001`：无效或已吊销 token
+  - `4002`：同一 `callId` 重放
+  - `4004`：非法消息（Zod 运行时校验失败）
+  - `4005`：WS 发送背压超限
+  - `4006`：活跃并发通话数达到上限
+  - `4007`：客户端采集设备丢失（`capture.event = "lost"`，如耳机断开）
+  - `4008`：客户端协议版本或必需能力不支持
+
+## 3. 握手与媒体就绪
+
+Client → Server：
 ```json
-{"t":"ready","protocol":2,"capabilities":{"playback_drain":true,"stream_identity":true,"voice_interrupt":true}}
+{"t":"ready","protocol":3,"capabilities":{"continuous_capture":true,"playback_cursor":true}}
 ```
 
-server ready含protocol/audio、capabilities.voice_interrupt、vad（confirm_ms/min_speech_ms/end_silence_ms/rms_ratio）与jitter_ms。客户端等待ready后才启动采集，不能在协商未知时先发legacy start。
-
-| Client消息 | 语义 |
-|---|---|
-| start + input_id | 首个输入；ID为1–128字符、通话内不可复用 |
-| end + input_id | 提交当前输入 |
-| abort + input_id + 可选playback | 只取消目标输入/回复，不自动开新ASR |
-| interrupt + target_input_id + new_input_id + 可选playback | 原子作废目标旧轮并装配新input/prebuffer；不等旧上游清理完成 |
-| playback_drained + stream_id | 客户端该流已排空，按原协议处理 |
-| ping | 保活 |
-
-playback形如{"stream_id":"out_...","played_ms":123}，必须finite且非负，只有与被取消输出匹配时才标client_reported；缺失/不匹配为unknown，不当作精确已听文本。
-
-服务端立即回复{"t":"input_started","input_id":"..."}。这不是供应商ASR ready；PCM进入prebuffer。当前同ID的重复start/interrupt只重发ACK，不重建ASR；更早退役ID及过期target不能取消/重启新轮。无活跃turn时仅允许针对最近一个已知input的交接。
-
-当前客户端ACK前缓冲最多256KiB、最多等待5s；超限/拒绝/超时中止并提示重呼叫。end在已缓存PCM之后发送。服务端ASR final/timeout/空结果为不同终态。
-
-## 下行身份与播放
-
-协商后的state/partial/asr/reply/pcm/pcm_end/interrupted/metrics/notice/error携带input_id；连接级ready/pong例外。客户端先按input_id过滤，再处理stream_id；所以thinking中迟到的旧首帧不能被当作新stream播放。
-
-每个PCM二进制帧之前都有JSON头：
-
+Server → Client：
 ```json
-{"t":"pcm","input_id":"in_...","stream_id":"out_...","sequence":0,"rate":24000,"bytes":960}
+{
+  "t": "ready",
+  "protocol": 3,
+  "audio": { "input_rate": 16000, "output_rate": 24000, "format": "pcm16" },
+  "capabilities": { "server_handoff": true, "segment_playback": true },
+  "vad": { "confirm_ms": 200, "short_burst_ms": 80, "unvoiced_after_ms": 300 },
+  "handoff_degraded": true,
+  "playback_no_progress_ms": 15000
+}
 ```
 
-header+下一binary按序配对。无头、长度不符、旧input、已取消stream、重复sequence丢弃；gap记录并继续。被拒旧PCM头也会清理待配对头，不能把其binary错配到新流。
+- `vad` 仅下发声学起声与有声指示参数，**不再下发 `end_silence_ms`**；客户端永不自行按静音计时结束回合。
+- `handoff_degraded: true` 表示当前未接入语义交棒模型，服务端按耐心退化规则工作，前端必须如实提示。
+- `playback_no_progress_ms` 由服务端统一下发（暂停期间客户端冻结看门狗）。
+- 客户端麦克风与播放节点就绪后发 `capture(started)` 与 `media_ready(output: "ready" | "blocked")`。只有收到 `media_ready` 才算真正接通，Siren 向宿主投递 `connected` 事件并开放开场话轮机会（`trigger.kind = "call_opening"`）；超 `MEDIA_READY_TIMEOUT_MS` 仍未就绪则通话按失败收口。
 
-## 本地确认与原子交接
+## 4. 消息清单
 
-1. 候选音频一直保留；自然模式确认近端讲话后，先切换允许的input身份并作废旧输出，再stopAll。
-2. 发送interrupt，等待新input_started后按序flush候选PCM；旧Core/TTS清理独立进行。
-3. 旧partial/final/state/PCM、旧abort与drained ACK不能覆盖新input；旧记录/metrics只有一次终态。
-4. 手动徽章使用同一作废/取消入口。静音或切PTT清除待恢复意图；PTT没有新按压不发送。
+### Client → Server（文本帧）
 
-ENDING新起声采用替换政策：取消旧ASR并开始独立输入，不自动拼接两句。旧轮已收到的partial仅保留为未定稿interrupted记录；迟到final被隔离。没有完整final时不声称旧句已完整转写。
+| 消息 `t` | 关键字段 | 语义 |
+|---|---|---|
+| `ready` | `protocol`, `capabilities` | 协议协商 |
+| `capture` | `event: started\|ended\|lost\|gap`, `capture_id`, `pos`/`from_pos`/`to_pos` | 采集代次、缺口与设备丢失上报 |
+| `media_ready` | `capture_id`, `output: ready\|blocked` | 媒体通道就绪；决定是否真正接通及 `output_ready` 事实 |
+| `input_start` | `input_id`, `onset_pos` | 起声提示；服务端打开回合、按 `onset_pos` 从环形缓存补发前导音频 |
+| `voice` | `input_id\|null`, `voiced`, `pos` | 有声/无声指示（不等于提交） |
+| `mute` | `muted`, `pos` | 静音切换；开启静音时如有已说内容则按当前内容交棒一次，解除静音不补发静音期间音频 |
+| `playback` | `state: playing\|paused\|idle`, `reason?`, `pos` | 播放总状态上报（如 `user_speaking` 暂停） |
+| `playback_progress` | `response_id`, `segment_id`, `attempt_id`, `played_samples`, `unplayed_ms` | 单调播放进度与本地未播水位（ms） |
+| `playback_drained` | `response_id`, `segment_id`, `attempt_id`, `played_samples` | 片段真正播放完毕（最后一个采样已送出设备渲染） |
+| `playback_failed` | `response_id`, `segment_id`, `attempt_id\|null`, `played_samples`, `code` | 客户端解码/设备渲染失败 |
+| `hangup` | — | **用户主动挂断 = 硬终结** |
+| `ping` | — | 心跳保活 |
 
-### 短输入语义（C05）
+### Server → Client（文本帧）
 
-客户端VAD的minSpeech（默认400ms）只标记"短于最短语音门"，不再决定丢弃：起声已确认（start/interrupt已发出、pre-roll已drain）的输入在静音断句时无论spokenMs是否达标都发end收尾，已缓冲PCM正常送ASR，由服务端终态判定——ASR可能识别出"嗯/不"等短句；空结果走既有empty_transcript notice回listening。abort只保留给从未begin的输入（假候选）与手动取消。ENDING语义不变：end后服务端进入ending等终态，不拼接、也不恢复被打断的旧输出（旧流在interrupt时已作废，保持作废）。
+| 消息 `t` | 关键字段 | 语义 |
+|---|---|---|
+| `ready` | `protocol`, `audio`, `capabilities`, `vad`, `handoff_degraded`, `playback_no_progress_ms` | 握手响应 |
+| `state` | `state` (`CallLifecycle`) | 通话生命周期切换 |
+| `input_opened` | `input_id` | 服务端已接纳该输入回合 |
+| `input_state` | `input_id`, `state` (`InputState`), `reason?` | 回合状态（含 `thinking_wait` / `explicit_wait` / `finalizing`） |
+| `draft` | `input_id`, `revision`, `text` | 替换语义的当前草稿快照；`revision` 单调递增 |
+| `input_committed` | `input_id`, `turn_id`, `text`, `action: resume\|discard` | 交棒完成；告知前端继续播旧回复（`resume`）还是显式舍弃旧回复（`discard`） |
+| `model_state` | `state` (`ModelExecState`), `response_id?` | 模型执行状态投影 |
+| `reply` | `response_id`, `text`, `emotion?` | 模型正文文本快照 |
+| `pcm` | `response_id`, `segment_id`, `sequence`, `attempt_id`, `rate`, `bytes` | 紧随其后的一帧 PCM16 二进制音频头 |
+| `segment_end` | `response_id`, `segment_id`, `attempt_id`, `total_samples`, `completeness` | 片段音频下发结束，附真实总采样数与完整性（`complete`/`truncated`/`unconfirmed`） |
+| `segment_failed` | `response_id`, `segment_id`, `attempt_id\|null`, `code`, `played_prefix_valid`, `retry_attempt_id?` | 片段合成失败；已下发有效前缀不整句重播，未出声失败可同 provider 有限重试一次并换 `retry_attempt_id` |
+| `output_discarded` | `response_id`, `reason` | 该条回复的未播音频已显式舍弃 |
+| `output_end` | `response_id`, `state: completed\|partial_failed\|discarded\|cancelled`, `unplayed_segments?` | 回复输出终态 |
+| `metrics` | `metrics` (`TurnLatencyMetrics`) | 单轮延迟指标 |
+| `notice` / `error` | `code`, `message`, `input_id?` | 提示与错误 |
+| `pong` | — | 心跳应答 |
 
-## VAD、参考回声与缓冲
+## 5. 核心语义约定
 
-VAD确认默认200ms；minSpeech默认400ms，用于结束后标记"短于最短语音门"的输入（C05：标记不再等于丢弃——已确认起声的短输入以end提交，交服务端ASR判定），不能拖慢起声确认；结束静音700ms、RMS ratio4、jitter350ms。合法0值不被默认值吞掉。候选期冻结参数，下一候选应用新值。
+### 5.1 唯一交棒控制器与耐心退化规则
+- 交棒只由服务端 `HandoffController` 决定。停顿 2/4/6 秒续说仍归属同一 `input_id`，ASR 长静音超 `ASR_IDLE_ROLL_MS` 可无缝换流续接，只交棒一次。
+- 退化四档（`RulesEndpointJudge`，`degraded = true`）：
+  1. **明确等待**（如“等一下，我想想”，只检末分句并排除“他让我等一下”等转述）：进入 `explicit_wait`，不因静音强发，直到她续说或明确结束。
+  2. **明显未说完**（连词/半句悬停如“我想说的是因为”）：进入 `thinking_wait`，到点重评不强发。
+  3. **强完整证据**（ASR 分句已 `definite` 且句末标点收尾）：约 `HANDOFF_COMPLETE_SILENCE_MS`（默认 3000ms）后进入 `finalizing`。
+  4. **未知/未定稿草稿**：约 `HANDOFF_UNCERTAIN_SILENCE_MS`（默认 8000ms）后进入 `finalizing`；空草稿超过 `HANDOFF_EMPTY_CANCEL_MS`（默认 2000ms）作废并记 `asr_empty`。
+- `finalizing` 等待 ASR 终稿期间她重新开口，立即撤销本次交棒并延续同一 `input_id`。
 
-pre-roll至少400ms，按合法确认窗口+余量+触发块增长（最大3s）；确认参数有界。回声参考只辅助检测，送入ASR的候选保留原浏览器AEC处理后的mic样本，避免晚确认删除首段。
+### 5.2 只暂停不取消、FIFO 排队与显式舍弃
+- 播放回复 A 期间她起声说 B：前端只暂停播放并冻结游标（`playback(paused, reason:"user_speaking")`），**不取消 A 的模型执行与 TTS**。
+- B 交棒时默认 `action: "resume"`：前端从冻结游标处续播 A，B 的音频严格排在 A 之后（FIFO）。
+- 仅当 B 为针对当前被打断回复的明确停止指令（如“别说了”“停一下”，排除否定/转述/讨论）时，交棒带 `action: "discard"`：仅取消 A 的剩余未播 TTS 片段并下发 `output_discarded(A)`，**不取消模型执行**，随后正常播 B。
+- 下一次发往宿主的 `/v1/chat/stream` 可附 `playback_report[]`（片段粒度：已播完段数、部分播放采样数、未播起始段、是否舍弃），绝不按时长伪造逐字已听文本。
 
-AudioContext在呼叫点击手势内resume。播放总线同时连接实际输出与AudioWorklet参考输入；采集graph输出静音以保持处理。辅助相关性模型每20ms分析一次、用有界历史估计单延迟参考残差；它不是经过多路径/非线性设备标定的完整AEC。纯回声、强/弱近端叠加有合成测试，iPhone真实外放尚未验收。
+### 5.3 片段化输出与水位准入
+- 模型文本经 `normalizeTtsScript` 提取表达指示（如 `[笑]`、`（轻声）`），动作标签不送入发音；未知标签移除并记录；纯动作片段跳过合成。
+- 读模型流永不等待播放；TTS 合成按客户端未播水位（`PCM_HIGH_WATER_MS` / `PCM_LOW_WATER_MS`）受控启动，即使客户端不发 `playback_progress` 也会在收到 `playback_drained` 时扣除已收口时长，避免水位锁死。
 
-## Drain、播放事实与Core
-
-pcm_end加本地播放节点排空才发送playback_drained；服务端默认4s兜底。服务端回listening不等于本地必已播完，客户端仍可作废旧排队音频。打断的流不再要求drain；旧ACK不写第二份completed结果。
-
-Core请求保持同一conversation，可附：
-
-```json
-{"interrupted_turn":{"turn_id":"...","input_id":"...","output_stream_id":"...","playback":{"basis":"client_reported","played_ms":123}}}
-```
-
-这是客户端观察，不是用户实际听见的保证；没有字音对齐，不按时长裁出精确已听正文。实际Core是否采用此字段需真实接入验证。Core done立即结束应用流并取消/释放HTTP body/reader；取消也必须传播到批量和流式TTS。
-
-notice包括empty_transcript；error包括asr_failed/asr_timeout/audio_budget_exceeded/tts_failed/core_failed及输入身份错误。批量fallback仅零PCM输出时允许；部分PCM后不整句重播。Core失败的已收原文从统一reply出口发布一次。
-
-## 验收范围
-
-本地四轮联动已覆盖thinking抢话→speaking抢话→手动取消→再次语音输入，逐轮非零PCM与final、迟到旧首帧、ACK顺序及旧状态隔离。设备可听停播延迟、iPhone外放误触发率、真实后继轮识别和真实Core历史仍NOT_EXECUTED，不能用mock替代。
+### 5.4 用户硬挂断 vs 模型软结束
+- **用户挂断**（WS `hangup` 帧或 `POST /v1/calls/:id/hangup`）：**硬终结**——前端立刻停采停播，服务端立刻中止 ASR、TTS、Core HTTP、宿主待发机会与环境观察，发送 `ended` 事件并关闭 WS（`1000`），绝不进入 linger。
+- **模型主动挂断**（`POST /v1/calls/:id/hangup-request`）：保留 A11 软结束（`drain → linger`，默认 15s；linger 内她开口则撤销，到期以 `model_hangup` 结束）。

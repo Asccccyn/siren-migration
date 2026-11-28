@@ -7,92 +7,63 @@ interface AsrProvider { transcribe(input): Promise<TranscriptResult>; createStre
 interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; synthesizeStream(request, signal?): AsyncIterable<PcmChunk> }
 ```
 
-选择由环境变量控制：`ASR_PROVIDER`支持volc/mock；`ASYNC_TTS_PROVIDER`与`REALTIME_TTS_PROVIDER`支持volc/elevenlabs/mock。档案必须匹配实际TTS链路，不自动把同一个音色ID用于不同供应商。
+选择由环境变量控制：
+- `ASR_PROVIDER` 支持 `volc` / `tencent` / `mock`（`ASR_BATCH_PROVIDER` 可单独覆盖语音条批量转写，默认跟随 `ASR_PROVIDER` 同族实现）。
+- `ASYNC_TTS_PROVIDER` 与 `REALTIME_TTS_PROVIDER` 支持 `volc` / `local` / `elevenlabs` / `mock`。
+- 档案必须匹配实际 TTS 链路，绝不自动跨供应商复用音色 ID，也绝不从 `local` 静默回退到 `volc`。
 
-开发环境缺少凭据时自动回退 Mock 并打警告；**生产环境直接拒绝启动**（`SIREN_ALLOW_MOCK_IN_PRODUCTION=true` 只豁免 mock provider 一组，不豁免 token / 签名 / R2 完整性检查）。
+开发环境缺少凭据时（除显式选择 `local` / `tencent` 必须 fail-fast 外）回退 Mock 并打警告；**生产环境直接拒绝启动**（`SIREN_ALLOW_MOCK_IN_PRODUCTION=true` 只豁免 mock provider 一组，不豁免 token / 签名 / R2 完整性检查）。
 
-实时通话侧统一经 `RealtimeVoiceProvider` 边界（P1-1）：默认实现
-`CascadeRealtimeProvider` 组合「流式 ASR + 流式 TTS」并显式声明
-`inputSampleRate / outputSampleRate`；未来 speech-to-speech 模型
-（Qwen Realtime / OpenAI / Gemini / 本地 S2S）实现同一接口即可接入，
-CoreBridge 与 conversation 所有权不变。
+实时通话侧统一经 `RealtimeVoiceProvider` 边界：`CascadeRealtimeProvider` 组合「流式 ASR + 流式 TTS」并显式声明 `inputSampleRate / outputSampleRate`；所有 TTS 推理（电话片段、语音条、声音设计、试音）共享全局 `TtsScheduler`（`local` 强制单推理槽，电话片段优先级高于语音条，活动通话期间声音设计自动排队等待）。
+
+## 本地 Breeze TTS 2 MLX（packages/providers/local-tts）
+
+- **进程边界**：独立本地推理服务，仅监听本机回环地址（默认 `LOCAL_TTS_URL=http://127.0.0.1:8793`、`LOCAL_TTS_WS_URL=ws://127.0.0.1:8794`）。浏览器与手机绝不直连本地模型；配置校验强制拒绝非回环地址，并要求显式锁定 `LOCAL_TTS_SERVER_REVISION` 与 `LOCAL_TTS_MODEL_REVISION`，缺项直接报错，**永不静默回落到火山 TTS**。
+- **锁定实现与模型**：
+  - 服务端：`Shoofio/gust-breeze-tts-2-mlx-server` @ `da4265fcaf4e971e6629120fd07908f145282c64` + 本地最小补丁 `0001-piece-end-event.patch`（让 `breeze_infer/ws_server.py` 在每段结束时显式发出 `piece_end` 事件，包含 `reason: "eos" | "frame_limit" | "error"`、`frames`、`max_frames`）。
+  - 模型权重：`Shoof/Gust-Breeze-TTS-2-MLX-Realtime` @ `928d97bb7404a6b7d2b68dbea0e08cdff4712450`（独立运行目录 `~/Projects/siren-local-tts/`，独立 `.venv` 69 个锁定依赖）。
+- **协议与完整性语义**：
+  - 合成走 WebSocket 事件流（PCM16 / 24kHz / mono）；支持跨网络块奇数残余字节的采样对齐。
+  - `piece_end.reason === "eos"` → `completeness: "complete"`；`reason === "frame_limit"` → `completeness: "truncated"`；未收到 `piece_end` 而连接结束 → `completeness: "unconfirmed"`。
+  - **真取消**：`AbortSignal` 触发时发送 `cancel` 并等待服务端回执 `cancelled` 后再释放槽位；正常 `done` 立即关闭连接，不附加等待延迟。
+- **声音设计与持久档案**：
+  - 支持 `GET /v1/voice-profiles`、`POST /v1/voice-profiles/design`、`POST /v1/voice-profiles/:id/rebuild`、`POST /v1/voice-profiles/:id/preview`。
+  - 声音设计生成的参考音频写入持久化 `VoiceAssetsRepository` + `ObjectStore`（不放 tmp），音色档案原子写入 `data/voices/<id>.json`（记录 `voice_design_recipe`、`reference_asset_id`、`server_revision`、`model_revision`）。服务端缓存清空后可通过 `/rebuild` 从参考资产恢复。
+  - 表达归一化后的 `direction` / `emotion` 映射为中文表达指令透传给本地服务端；动作标签不进入发音正文。
+- **单推理槽调度**：`LOCAL_TTS_SLOTS=1`，所有合成入口统一经 `TtsScheduler` 串行排队，避免并发触发服务端 `409 busy`。
+- **实测基准（M6 24 GiB，与现役 Qwen4B / oído / Siren / estómago 共存）**：冷启动约 90s（建议作为常驻回环进程运行），RSS 稳定约 1.46 GiB，热态首包 TTFB 242–325 ms，长短句 RTF 0.874–0.902（< 1.0），中途取消释放耗时 313 ms。音色听感/审美需由用户试听拍板。
+
+## 腾讯云实时 ASR（packages/providers/tencent-asr）
+
+- **定位**：候选流式 ASR Provider，与火山凭据完全隔离（`TENCENT_ASR_APP_ID` / `TENCENT_ASR_SECRET_ID` / `TENCENT_ASR_SECRET_KEY`）。选择 `ASR_PROVIDER=tencent` 时三项缺一即拒绝启动，不静默切回火山。
+- **协议**：实时语音识别 v2 WebSocket（默认 `wss://asr.cloud.tencent.com/asr/v2/{appId}`），参数按字典序拼接计算 HMAC-SHA1 并 URL 编码签名；支持 16kHz PCM16 按 6400 字节分包发送、按 `result.index` 替换分句草稿、`end` 发送终结帧并等待 `final=1`、连接级 `hotword_list`（权重自动裁剪至 `1–11`）及表级 `TENCENT_ASR_HOTWORD_ID`。
+- **语音条批量转写**：腾讯实时 ASR 不自动覆盖批量文件转写；需要时可通过 `ASR_BATCH_PROVIDER=volc` 显式保留火山批量转写。
+- **验证状态**：确定性签名、热词裁剪、分包替换与取消已通过本地协议测试；**尚未在真实腾讯云凭据下执行在线验收**。
 
 ## 火山 ASR（packages/providers/volc-asr）
 
-- **批量**：`POST {VOLC_ASR_BATCH_URL}`（默认 `https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash`，大模型录音文件极速版 one-shot），Header `X-Api-App-Key` / `X-Api-Access-Key` / `X-Api-Resource-Id`（默认 `volc.bigasr.auc_turbo`）/ `X-Api-Request-Id` / `X-Api-Sequence: -1`；成败看响应头 `X-Api-Status-Code`（成功=20000000，HTTP 可能恒 200），文本在 `result.text`，`result.utterances[].end_time`（毫秒）取时长；audio.data 为 base64。
-- **流式（v1.1 按当前官方协议重写，P0-8）**：大模型流式识别 v3
-  `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`（双向流式，实时出字；
-  可用 `VOLC_ASR_WS_URL` 换 `bigmodel_async` 优化版 / `bigmodel_nostream` 多语种版）。
-  - 鉴权走 HTTP header：`X-Api-App-Key`（APP ID）/ `X-Api-Access-Key`（AccessToken）/
-    `X-Api-Resource-Id`（默认 `volc.bigasr.sauc.duration`，Seed ASR 为 `volc.seedasr.sauc.duration`）/
-    `X-Api-Connect-Id`（每次连接 UUID）。
-  - 二进制帧：`[4B header][payload size][gzip payload]`；首帧 full client request
-    （JSON：app/user/audio/request），音频帧 audio-only（PCM16/16k，约 100ms/包），
-    末帧 audio-only + last-packet flag；服务端 full response 带 sequence（负值=末包）。
-  - `options` 真正生效：profile → `user.uid`；language → `audio.language`
-    （仅多语种 `bigmodel_nostream` 端点携带）。
-  - partial 覆盖式更新；`definite=true` 的 final 只提交一次（重复下发不重复拼接）。
-  - 协议编解码集中在 `protocol.ts`；上游字段若调整只改该文件。
-- 真实验收：`VOLC_REAL_INTEGRATION=1` + 凭据（旧双件套或 `VOLC_API_KEY` 单钥任一）运行 `tests/volc-real-integration.test.ts`；正弦 PCM 用例是链路健康探针，不验收识别精度与音色。
+> **隔离与保留原则**：生产现有 `VOLC_API_KEY` / `VOLC_APP_ID` / `VOLC_ACCESS_TOKEN` 完整保留、不可删除或改名；作为当前生产默认链路及显式切换时的独立 Provider，绝不作为 `local` 的静默兜底。
+
+- **批量**：`POST {VOLC_ASR_BATCH_URL}`（默认 `https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash`），Header `X-Api-App-Key` / `X-Api-Access-Key` / `X-Api-Resource-Id`（默认 `volc.bigasr.auc_turbo`）/ `X-Api-Request-Id` / `X-Api-Sequence: -1`；成败看响应头 `X-Api-Status-Code=20000000`。
+- **流式**：大模型流式识别 v3 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`（支持 `VOLC_API_KEY` 单头鉴权或双件套）。partial 覆盖式更新；`definite=true` 的 final 只提交一次；支持热词注入。
+- 真实验收：`VOLC_REAL_INTEGRATION=1` 运行 `tests/volc-real-integration.test.ts`。
 
 ## 火山 TTS（packages/providers/volc-tts）
 
-- **批量**：`POST {VOLC_TTS_URL}`（默认 `https://openspeech.bytedance.com/api/v1/tts`；**API-key 单钥账号无此端点权限——异步链路经双向流式聚合等价实现**，返回容器以响应 content-type 为准，如请求 mp3 实得 wav），`app{appid,token,cluster}` + `audio{voice_type,encoding,speed_ratio,emotion...}` + `request{reqid,text,operation:query}`；code=3000 成功。异步链路 `encoding=mp3`；实时兜底 `encoding=pcm` + 真实 sample_rate。
-- **实时（v1.1 重写为真 provider-level streaming，P0-9）**：v3 双向流式
-  `wss://openspeech.bytedance.com/api/v3/tts/bidirection`（事件驱动：
-  StartConnection → StartSession(speaker/audio_params) → TaskRequest(text 流式输入)
-  → TTSResponse(音频流式输出) → FinishSession）。
-  - Header 鉴权同 ASR v3；资源 ID `VOLC_TTS_RESOURCE_ID`（默认 `volc.service_type.10029`）。
-  - 连接复用：一条 WebSocket 承载多个 session（按 session id 多路复用），
-    句间无需重新握手；建连互斥（并发首次调用共享同一个连接建立过程，
-    无孤儿连接）；`StartConnection → ConnectionStarted` 就绪门控后才发
-    `StartSession`（就绪超时会关闭 socket，不积累僵尸连接）。
-  - 取消是 session 级的（v1.1.1）：AbortSignal 发送 `CancelSession(101)`，
-    服务端真正停止该 session 的剩余合成并回 `SessionCanceled(151)`；
-    只 fail 自己的 session channel，共享连接与其他通话的 session 不受影响；
-    正常结束仍走 `FinishSession(102) → SessionFinished(152)`；只有 socket 级
-    错误才废弃整条连接。进程关停时经 ProviderBundle.dispose 释放连接
-    （dispose 打断 in-flight 建连，连接不会复活）。
-  - `synthesizeStream(request, signal)`：barge-in 时上游真正停止合成；
-    chunk 携带真实 sampleRate（P0-7）。
-  - 情绪映射：`voice-map.ts` 的 emotion / emotion_scale 进入 `audio_params`；
-    语速映射为 `speech_rate`（[-50,100]）；音色 ID 只来自 profile / `VOLC_VOICE_ID`。
-- **声音复刻音色（v3 资源互斥坑）**：复刻音色（控制台「声音复刻」得到的
-  `S_xxx` / `saturn_xxx` 音色 ID）与系统音色分属不同资源，`X-Api-Resource-Id`
-  必须对应：复刻 2.0 用 `seed-icl-2.0`、复刻 1.0 用 `seed-icl-1.0`（需先在
-  控制台开通 megatts）；系统音色用 `seed-tts-2.0` / `volc.service_type.10029`。
-  用错资源时服务端报 `55000000`（= 该资源下音色不存在，与乱编音色 ID 同症），
-  资源未开通报 `45000030 requested resource not granted`。由于
-  `VOLC_TTS_RESOURCE_ID` 是全局单值，切到复刻音色后 `VOLC_VOICE_ID` 的系统
-  音色兜底在该资源下不可用，反之亦然。复刻音色 ID 填在 `data/voices/`
-  各 profile 的 `voiceId`（个人配置，gitignore，不入库）。
-- 旧的「句子级批量 + 预取」假流式实现已删除。
+- **批量**：`POST {VOLC_TTS_URL}`（API-key 单钥账号经双向流式聚合等价实现）。
+- **实时**：v3 双向流式 `wss://openspeech.bytedance.com/api/v3/tts/bidirection`，支持多路复用与 session 级 `CancelSession(101) → SessionCanceled(151)` 真取消。
+- **声音复刻音色**：复刻音色（`S_` / `saturn_` 开头）须与 `VOLC_TTS_RESOURCE_ID=seed-icl-2.0` 或 `seed-icl-1.0` 匹配；系统音色须与 `seed-tts-2.0` / `volc.service_type.10029` 匹配。
 
 ## ElevenLabs（packages/providers/elevenlabs-tts）
 
-- 批量格式显式映射（P1-2）：`mp3 → mp3_44100_128`（如实返回 mp3/44100）；
-  `wav/pcm → pcm_{rate}`（ElevenLabs 无 wav 输出，如实返回 pcm + 正确 MIME）；
-  不支持的 pcm 采样率抛 `unsupported_format`，不伪装。
-- 流式：官方 `/v1/text-to-speech/{id}/stream` 端点 + 响应体增量读取
-  （provider 端流式；pcm_24000），AbortSignal 透传 fetch。
-- 情绪映射到 `voice_settings`；需要 `ELEVENLABS_API_KEY` + `ELEVENLABS_VOICE_ID`。
+- 批量格式显式映射：`mp3 → mp3_44100_128`；`wav/pcm → pcm_{rate}`；不支持的采样率抛 `unsupported_format`。
+- 流式：`/v1/text-to-speech/{id}/stream` + AbortSignal 透传。
 
 ## Mock（packages/providers/mock）
 
-- `MockAsrProvider`：可脚本化 partials/final/failEnd；feed 计数字节。
-- `MockTtsProvider`：按文本长度生成正弦 PCM（60ms/字）；`faults` 注入流式/批量失败
-  用于验证降级链；`synthesizeStream` 尊重 AbortSignal（取消即抛错）。
+- `MockAsrProvider`：可脚本化 partials/final/connectFailures/failEnd；记录 `hotwords` 与字节计数。
+- `MockTtsProvider`：按文本长度生成正弦 PCM（60ms/字）；支持故障注入与 AbortSignal 真取消。
 
-## 新增 Provider 步骤
+## 取消与统一调度
 
-1. 新建 `packages/providers/<name>`，实现 `AsrProvider` 或 `TtsProvider`
-   （实时语音整体替换则实现 `RealtimeVoiceProvider`）；
-2. 在 `provider-registry.ts` 注册环境变量分支；
-3. 在 voice profile JSON 中把 `provider` 指向它；
-4. 无需改动任何业务代码。
-
-## 1012 取消与生成脚本
-
-批量和流式TTS都接收AbortSignal。HTTP请求同时受turn取消与Provider超时控制；API-key批量聚合透传signal到bidi session。排队取消立即落定，后续session仍等待在途前驱释放，不越过它抢同一通道。
-
-filler脚本通过统一registry及选定profile生成；mock必须显式--mock，非mock缺能力拒绝，产物manifest标注来源。bundle由脚本finally dispose。真实生成仍会消耗配额，未获批准不执行；本批仅fake验证。
+批量 TTS、流式 TTS、声音设计、试音均统一经过 `TtsScheduler` 并接收 `AbortSignal`；排队等待期限（`TTS_QUEUE_TIMEOUT_MS`）与推理执行期限（`TTS_RUN_TIMEOUT_MS`）分别计量。排队取消立即落定，运行中取消等待前驱真正释放槽位后再放行后续任务。

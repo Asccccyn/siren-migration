@@ -60,6 +60,7 @@ export class EnvironmentObserver {
   private windowIndex = 0;
   private windowStartedAt: number | null = null; // epoch ms of first sample
   private inflight: Promise<void> | null = null;
+  private inflightAbort: AbortController | null = null;
   private generation = 0;
   private closed = false;
   private paused = false;
@@ -114,13 +115,20 @@ export class EnvironmentObserver {
 
   setPaused(paused: boolean): void {
     this.paused = paused;
-    if (paused) this.discardWindow('muted');
+    if (paused) {
+      this.generation += 1;
+      this.inflightAbort?.abort();
+      this.inflightAbort = null;
+      this.discardWindow('muted');
+    }
   }
 
-  /** 通话终结：丢弃缓存与投递资格，在途分析按代次失效 */
+  /** 通话终结：丢弃缓存与投递资格，真实取消在途分析并按代次丢弃迟到结果 */
   shutdown(): void {
     this.closed = true;
     this.generation += 1;
+    this.inflightAbort?.abort();
+    this.inflightAbort = null;
     this.window.clear();
     this.carried = [];
     this.continuous = [];
@@ -166,6 +174,7 @@ export class EnvironmentObserver {
     this.lastSubmitAt = now;
     const contamination = this.contaminationRatio(startSample, endSample);
     const controller = new AbortController();
+    this.inflightAbort = controller;
     let run: Promise<void> = Promise.resolve();
     run = (async () => {
       try {
@@ -179,6 +188,7 @@ export class EnvironmentObserver {
         this.log.warn('environment_analysis_failed', errorFields(error));
       } finally {
         if (this.inflight === run) this.inflight = null;
+        if (this.inflightAbort === controller) this.inflightAbort = null;
       }
     })();
     this.inflight = run;
@@ -237,9 +247,12 @@ export class EnvironmentObserver {
 
   private contaminationRatio(startSample: number, endSample: number): number {
     const total = endSample - startSample;
-    if (total <= 0 || this.playbackIntervals.length === 0) return 0;
+    const intervals = this.playbackFrom !== null
+      ? [...this.playbackIntervals, [this.playbackFrom, Math.max(this.position, endSample)] as [number, number]]
+      : this.playbackIntervals;
+    if (total <= 0 || intervals.length === 0) return 0;
     let overlap = 0;
-    for (const [from, to] of this.playbackIntervals) {
+    for (const [from, to] of intervals) {
       overlap += Math.max(0, Math.min(to, endSample) - Math.max(from, startSample));
     }
     // 只保留仍可能重叠的区间，避免无限增长

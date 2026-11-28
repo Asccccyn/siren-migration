@@ -24,9 +24,11 @@ import {
   CallCenter,
   CallEventNotifier,
   FillerManager,
+  VoiceDesignService,
   VoiceProfileRegistry,
   VoiceService,
   buildProviders,
+  createOidoEnvironmentAnalyzer,
   type ProviderBundle,
   type SirenConfig,
   loadConfig
@@ -38,6 +40,7 @@ import { registerAuthHook, normalizeRequestPath } from './auth.ts';
 import { createOAuth } from './oauth/index.ts';
 import { registerHealthRoute } from './routes/health.ts';
 import { registerVoiceMessageRoutes } from './routes/voice-message.ts';
+import { registerVoiceProfileRoutes } from './routes/voice-profiles.ts';
 import { registerCallSessionRoutes } from './routes/call-session.ts';
 import { registerCallInviteRoutes, startInviteExpirySweeper } from './routes/call-invites.ts';
 import { registerVoiceAssetAudioRoute } from './routes/voice-asset-audio.ts';
@@ -171,6 +174,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
       : null
   });
 
+  const environmentAnalyzer = config.realtime.environment.enabled && config.oido.baseUrl && config.oido.token
+    ? createOidoEnvironmentAnalyzer({
+        baseUrl: config.oido.baseUrl,
+        token: config.oido.token,
+        principal: config.oido.principal,
+        waitMs: config.oido.waitMs
+      })
+    : undefined;
+
   const callCenter = new CallCenter({
     config,
     logger,
@@ -183,6 +195,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     sessionsRepo,
     turnsRepo,
     eventNotifier: callEvents,
+    environmentAnalyzer,
     // 宿主的机会取消入口：用户先开口时取消尚未执行的开场/主动发言机会
     cancelOpportunity: hostBaseUrl
       ? async (opportunityId: string): Promise<boolean> => {
@@ -247,7 +260,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     ttsQueue: () => providers.ttsScheduler.pending(),
     localTts: providers.localTtsHealth
   });
+  const voiceDesign = new VoiceDesignService({
+    voiceDesign: providers.voiceDesign,
+    tts: providers.asyncTts,
+    activeTtsName: providers.active.asyncTts,
+    ttsScheduler: providers.ttsScheduler,
+    profiles,
+    assetsRepo,
+    store: providers.store,
+    logger
+  });
   registerVoiceMessageRoutes(app, { config, logger, voice, pipeline });
+  registerVoiceProfileRoutes(app, { voiceDesign, ttsScheduler: providers.ttsScheduler, activeTts: providers.active.realtimeTts });
   registerCallSessionRoutes(app, { callCenter });
   // B5/P1（2026-10-24）：来电邀请持久状态 + 服务端过期回收（重启即恢复扫描）
   const invites = new CallInvitesRepository(db);
