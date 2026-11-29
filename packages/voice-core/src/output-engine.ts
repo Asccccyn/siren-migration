@@ -86,7 +86,8 @@ export class OutputEngine {
   constructor(private readonly deps: OutputEngineDeps) {
     this.log = deps.logger.child({ component: 'output-engine', call_id: deps.callId });
     this.style = resolveStyle(deps.profile);
-    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (_segment, remainingMs) => {
+    this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (segment, remainingMs) => {
+      if (segment.kind === 'content' && segment.playback.state === 'drained') this.lastDrainedText = segment.text;
       // 片段已有播放终态：把该片段剩余未播时长从未播水位里扣除（不与 progress 重复扣减）
       this.synth.noteConsumed(remainingMs);
     }, (plan) => this.settlePlan(plan));
@@ -139,14 +140,13 @@ export class OutputEngine {
 
   /** 最近一轮助手回复文本（供起声时附和/语义交棒上下文判断，不改变输出顺序） */
   get lastAssistantText(): string {
-    const all = this.queue.all();
-    for (let i = all.length - 1; i >= 0; i--) {
-      if (all[i]!.text.trim()) return all[i]!.text.trim();
-    }
-    return this.lastSettledAssistantText;
+    const head = this.queue.interruptedTarget();
+    const active = head?.segments.find(segment => segment.kind === 'content' &&
+      segment.playback.state === 'sent' && segment.playback.playedSamples > 0);
+    return active?.text ?? this.lastDrainedText;
   }
 
-  private lastSettledAssistantText = '';
+  private lastDrainedText = '';
 
   /** 估算的客户端未播水位（ms）：客户端回执 + 回执之后新下发的音频 */
   get unplayedMs(): number {
@@ -298,7 +298,6 @@ export class OutputEngine {
       if (rest) this.addContentSegment(plan, rest, params.metrics);
       // 模型文字结束不取消等待音：等待音要盖的是之后的首音延迟，由正文首音取消
       plan.close(received);
-      if (received.trim()) this.lastSettledAssistantText = received.trim();
       this.deps.port.onModelState('finalizing', turnId);
       this.deps.port.sendJson({ t: 'reply', response_id: turnId, text: received, emotion: this.style.emotion });
     } catch (error) {

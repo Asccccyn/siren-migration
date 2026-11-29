@@ -1,8 +1,8 @@
 # Siren 实时通话协议 v3
 
-协议版本为 `3`（`WS_PROTOCOL_VERSION = 3`），定义见 [websocket.ts](file:///Users/owner/Projects/siren/packages/contracts/src/websocket.ts)。
+协议版本为 `3`（`WS_PROTOCOL_VERSION = 3`），定义见 [websocket.ts](../packages/contracts/src/websocket.ts)。
 
-旧协议 v2 客户端不再兼容：握手 `ready.protocol !== 3` 或未声明 `continuous_capture: true`、`playback_cursor: true` 时，服务端立即下发 `{"t":"error","code":"unsupported_protocol",...}` 并以关闭码 `4008` 断开，绝不悄悄回落到旧的半双工取消语义。
+旧协议 v2 客户端不再兼容：握手 `ready.protocol !== 3` 或显式声明不支持 `continuous_capture`、`playback_cursor` 时，服务端立即下发 `{"t":"error","code":"unsupported_protocol",...}` 并以关闭码 `4008` 断开，绝不悄悄回落到旧的半双工取消语义。
 
 ## 1. 五维独立状态模型
 
@@ -50,7 +50,7 @@ Server → Client：
 ```
 
 - `vad` 仅下发声学起声与有声指示参数，**不再下发 `end_silence_ms`**；客户端永不自行按静音计时结束回合。
-- `handoff_degraded: true` 表示当前未接入语义交棒模型，服务端按耐心退化规则工作，前端必须如实提示。
+- `handoff_degraded` 表示当前通话是否缺少已确认可用的语义证据。首次成功推理和后续故障通过 `handoff_status` 更新。`GET /health` 可独立检查本机工作进程。
 - `playback_no_progress_ms` 由服务端统一下发（暂停期间客户端冻结看门狗）。
 - 客户端麦克风与播放节点就绪后发 `capture(started)` 与 `media_ready(output: "ready" | "blocked")`。只有收到 `media_ready` 才算真正接通，Siren 向宿主投递 `connected` 事件并开放开场话轮机会（`trigger.kind = "call_opening"`）；超 `MEDIA_READY_TIMEOUT_MS` 仍未就绪则通话按失败收口。
 
@@ -80,10 +80,11 @@ Server → Client：
 | `ready` | `protocol`, `audio`, `capabilities`, `vad`, `handoff_degraded`, `playback_no_progress_ms` | 握手响应 |
 | `state` | `state` (`CallLifecycle`) | 通话生命周期切换 |
 | `input_opened` | `input_id` | 服务端已接纳该输入回合 |
-| `floor` | `action: pause\|resume`, `input_id`, `reason?` | 服务端发言权控制（`server_floor_control: true`）：确认有效语音/本人身份后才发 `pause` 暂停播放，作废/确认旁人时发 `resume` |
+| `floor` | `action: duck\|unduck\|pause\|resume`, `input_id`, `gain?`, `reason?` | 低音量继续播放和真正暂停分别报告；`duck` 模式近端起声可先调整增益。 |
 | `input_state` | `input_id`, `state` (`InputState`), `reason?` | 回合状态（含 `thinking_wait` / `explicit_wait` / `finalizing` / `verifying`） |
 | `draft` | `input_id`, `revision`, `text` | 替换语义的当前草稿快照；`revision` 单调递增 |
-| `input_committed` | `input_id`, `turn_id`, `text`, `action: resume\|discard` | 交棒完成；告知前端继续播旧回复（`resume`）还是显式舍弃旧回复（`discard`） |
+| `handoff_status` | `degraded` | 语义判定服务可用性变化 |
+| `input_committed` | `input_id`, `turn_id`, `end_pos`, `text`, `action: resume\|discard` | 交棒完成；告知前端继续播旧回复（`resume`）还是显式舍弃旧回复（`discard`） |
 | `model_state` | `state` (`ModelExecState`), `response_id?` | 模型执行状态投影 |
 | `reply` | `response_id`, `text`, `emotion?` | 模型正文文本快照 |
 | `pcm` | `response_id`, `segment_id`, `sequence`, `attempt_id`, `rate`, `bytes` | 紧随其后的一帧 PCM16 二进制音频头 |
@@ -97,7 +98,10 @@ Server → Client：
 
 ## 5. 核心语义约定
 
-### 5.1 唯一交棒控制器与耐心退化规则
+### 5.1 唯一交棒控制器与模型证据
+
+`local` 模式使用最近最多 2 秒合格采样和模型中文阈值。输入暂停后，ASR 可继续修订，同时声学判断可随采样更新。明确等待与明显半句先保留；正常完整发言获得证据后即可收终稿。3 秒 / 8 秒仅是显式规则模式的参数。端点错误、取消或过期判定不能单独促成提交。`end_pos` 表示不可撤销提交覆盖的采样截止位置。前端只把之后的有效区间带入下一回合。
+
 - 交棒只由服务端 `HandoffController` 决定。停顿 2/4/6 秒续说仍归属同一 `input_id`，ASR 长静音超 `ASR_IDLE_ROLL_MS` 可无缝换流续接，只交棒一次。
 - 退化四档（`RulesEndpointJudge`，`degraded = true`；**语义未完与明确等待优先于句末标点**，省略号/冒号/逗号/顿号及“因为……”“我觉得……”等均按未说完处理，且在 ASR `final` 终稿到达后二次复核）：
   1. **明确等待**（如“等一下，我想想”“让我想想”，只检末分句并排除“他让我等一下”等转述）：进入 `explicit_wait`，不因静音强发，直到她续说或明确结束。
@@ -106,12 +110,11 @@ Server → Client：
   4. **未知/未定稿草稿**：约 `HANDOFF_UNCERTAIN_SILENCE_MS`（默认 8000ms）后进入 `finalizing`；空草稿超过 `HANDOFF_EMPTY_CANCEL_MS`（默认 2000ms）作废并记 `asr_empty`。
 - `finalizing` / `verifying` 期间她重新开口，立即撤销本次交棒或中止在途声纹核验，延续同一 `input_id` 且不丢 PCM。
 
-### 5.2 候选起声与发言权分离、只暂停不取消、严格 FIFO 与显式舍弃
-- 协商 `server_floor_control: true` 后：前端检测原始起声只发 `input_start` 候选并持续上传，**不立即停播**；服务端在确认有效文本与（开启本人声纹门禁时的）`owner` 身份后下发 `floor(pause)`，客户端才暂停播放并冻结游标（`playback(paused, reason:"user_speaking")`）。开启本人声纹门禁时，`bystander` 与 `unknown`（含 `no_enrollment`/`too_short`/超时）均禁止提交为本人输入。
-- B 交棒时默认 `action: "resume"`：前端从冻结游标处续播 A；输出队列对未封口的前序回复施加严格 FIFO 栅栏，B 仅在 A 的全部片段进入顺序后依次下发（不会出现 `A1 → B1 → A2` 串序）。
-- 仅当 B 为针对当前被打断回复的明确舍弃指令（如“别说了”“这句不用继续”，排除临时暂停“停一下”及否定/转述/讨论）时，交棒带 `action: "discard"`：始终作用于队头正在播/被打断的旧回复 A（绝不误弃已排队的 B），仅取消 A 的剩余未播 TTS 片段并下发 `output_discarded(A)`，**不取消模型执行**，且等模型流自然收口后完整落库。
-- 单条回复结算完毕后立刻释放完整 `ResponsePlan` 与实时指标对象，仅保留有界摘要环。
-- 下一次发往宿主的 `/v1/chat/stream` 可附 `playback_report[]`（片段粒度：已播完段数、部分播放采样数、未播起始段、是否舍弃），绝不按时长伪造逐字已听文本。
+### 5.2 候选起声、降音和明确暂停
+
+普通模式协商 `floor_mode=duck`，前端声学起声时降低当前输出并继续消费采样。Siren 决定正式输入准入、明确暂停与舍弃目标。后台等待身份期间音频已保留，非本人或纯附和按其上下文收口。已确认本人暂停后出现新声音时，须核验该段的归属，等待期间的词不会先写入本人识别流。
+
+明确暂停保留未播 PCM 和游标。用户交棒后旧尾继续，新的模型轮仍走 estómago 的接纳顺序和会话锁。明确舍弃只撤销目标回复的剩余音频与合成任务。
 
 ### 5.3 片段化输出与水位准入
 - 模型文本经 `normalizeTtsScript` 提取表达指示（如 `[笑]`、`（轻声）`），动作标签不送入发音；未知标签移除并记录；纯动作片段跳过合成。

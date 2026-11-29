@@ -193,6 +193,7 @@ describe('腾讯 ASR 全面替换（实时 + 语音条极速版 + 零火山回�
         ASYNC_TTS_PROVIDER: 'mock',
         REALTIME_TTS_PROVIDER: 'mock',
         SIREN_CORE_BRIDGE: 'mock',
+        HANDOFF_JUDGE: 'rules', // This fixture isolates Tencent routing; acoustic endpointing has its own acceptance test.
         HANDOFF_COMPLETE_SILENCE_MS: '120',
         HANDOFF_UNCERTAIN_SILENCE_MS: '240'
       },

@@ -320,7 +320,7 @@ class TencentAsrSession implements AsrStream {
   private emitSnapshot(): void {
     const segments = this.snapshotSegments();
     const text = segments.map((segment) => segment.text).join('');
-    const key = segments.map((segment) => `${segment.key}:${segment.definite ? '1' : '0'}:${segment.text}`).join('\u0000');
+    const key = JSON.stringify(segments.map(s => [s.key, s.definite, s.startMs, s.endMs, s.text]));
     if (key === this.lastSnapshotKey) return;
     this.lastSnapshotKey = key;
     this.handlers.onResult?.({ segments, text });
@@ -465,7 +465,8 @@ class TencentAsrSession implements AsrStream {
   }
 
   private buildResult(finality: 'final' | 'degraded', degradedReason?: string): TranscriptResult {
-    const segments = this.snapshotSegments().map((segment) => ({ ...segment, definite: true }));
+    const snapshot = this.snapshotSegments();
+    const segments = finality === 'final' ? snapshot.map(segment => ({ ...segment, definite: true })) : snapshot;
     return {
       text: segments.map((segment) => segment.text).join('').trim(),
       language: this.options.language ?? 'zh-CN',

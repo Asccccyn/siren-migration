@@ -136,15 +136,15 @@ export interface SirenConfig {
     vad: { confirmMs: number; shortBurstMs: number; unvoicedAfterMs: number };
     /** ASR：建连超时 / 等终稿上限 / 静音多久释放识别流 / 单条识别流软硬上限（ms） */
     asr: { connectTimeoutMs: number; finalWaitMs: number; idleRollMs: number; streamSoftMaxMs: number; streamHardMaxMs: number };
-    /** 交棒控制器：判定组件 none=仅计时；rules=耐心退化规则；http=语义端点服务（如 LiveKit v1.1-mini / OpenAI 兼容小模型） */
+    /** local=本机 LiveKit 声学证据；http=显式文字服务；rules/none=兼容退化模式。 */
     handoff: {
-      judge: 'none' | 'rules' | 'http';
+      judge: 'none' | 'rules' | 'http' | 'local';
       completeSilenceMs: number;
       uncertainSilenceMs: number;
       emptyCancelMs: number;
       /** 语义判定不可用时的界面状态（如实显示退化） */
       degraded: boolean;
-      /** 语义端点服务配置（HANDOFF_JUDGE=http 且配置 URL 时启用，degraded=false） */
+      /** 显式 HTTP 服务地址或本机声学工作进程的回环地址。 */
       endpointUrl?: string;
       endpointMode?: 'auto' | 'eou' | 'openai';
       endpointModel?: string;
@@ -155,7 +155,7 @@ export interface SirenConfig {
     };
     /** 文本分段：软目标/硬上限（字符）、待合成片段积压上限、全通话暂存字符总预算（R12） */
     segments: { softChars: number; maxChars: number; maxPending: number; maxStagedChars: number };
-    /** 前台发言权模式：pause=普通开口暂停续播（默认复审基线）；duck=普通开口平滑降音续播 */
+    /** 前台发言权模式：pause=显式兼容暂停；duck=默认普通开口平滑降音续播 */
     floorMode: 'pause' | 'duck';
     /** 输出预算：单段最大音频、客户端未播 PCM 高/低水位、单段最大输入字符（ms / 字符） */
     output: { segmentMaxAudioMs: number; pcmHighWaterMs: number; pcmLowWaterMs: number; segmentMaxInputChars: number };
@@ -343,9 +343,9 @@ function resolveCoreSection(env: EnvSource) {
 /** 实时链路可调参数段（规范第 47 节第 14 条：全部配置化） */
 function resolveRealtimeTunables(env: EnvSource) {
   const endpointUrl = (env.HANDOFF_ENDPOINT_URL ?? '').trim();
-  const rawJudge = (env.HANDOFF_JUDGE ?? (endpointUrl ? 'http' : 'rules')).trim().toLowerCase();
-  const judge: 'none' | 'rules' | 'http' =
-    rawJudge === 'none' ? 'none' : rawJudge === 'http' && endpointUrl ? 'http' : 'rules';
+  const rawJudge = (env.HANDOFF_JUDGE ?? (endpointUrl ? 'http' : 'local')).trim().toLowerCase();
+  const judge: SirenConfig['realtime']['handoff']['judge'] =
+    rawJudge === 'local' ? 'local' : rawJudge === 'none' ? 'none' : rawJudge === 'http' && endpointUrl ? 'http' : 'rules';
   const rawEndpointMode = (env.HANDOFF_ENDPOINT_MODE ?? 'auto').trim().toLowerCase();
   const endpointMode: 'auto' | 'eou' | 'openai' =
     rawEndpointMode === 'eou' || rawEndpointMode === 'openai' ? rawEndpointMode : 'auto';
@@ -380,13 +380,13 @@ function resolveRealtimeTunables(env: EnvSource) {
         streamHardMaxMs: num(env, 'ASR_STREAM_HARD_MAX_MS', 110000)
       },
       handoff: {
-        // http=配置语义端点服务（如 LiveKit v1.1-mini EOU / OpenAI 兼容小模型，degraded=false，异常自动回退规则）；
+        // local=固定版本本机声学模型；http=显式选择的文字端点，故障保持等待。
         // rules=耐心退化规则；none=只按静音阈值计时。
         judge,
         completeSilenceMs: num(env, 'HANDOFF_COMPLETE_SILENCE_MS', 3000),
         uncertainSilenceMs: num(env, 'HANDOFF_UNCERTAIN_SILENCE_MS', 8000),
         emptyCancelMs: num(env, 'HANDOFF_EMPTY_CANCEL_MS', 2000),
-        degraded: judge !== 'http',
+        degraded: true, // handshake availability is established by the actual per-call judge
         ...(endpointUrl ? { endpointUrl } : {}),
         endpointMode,
         ...(env.HANDOFF_ENDPOINT_MODEL?.trim() ? { endpointModel: env.HANDOFF_ENDPOINT_MODEL.trim() } : {}),
@@ -401,7 +401,7 @@ function resolveRealtimeTunables(env: EnvSource) {
         maxPending: num(env, 'SEGMENT_MAX_PENDING', 60),
         maxStagedChars: Math.max(4000, num(env, 'SEGMENT_MAX_STAGED_CHARS', 120_000))
       },
-      floorMode: ((env.FLOOR_MODE ?? 'pause').trim().toLowerCase() === 'duck' ? 'duck' : 'pause') as 'pause' | 'duck',
+      floorMode: ((env.FLOOR_MODE ?? 'duck').trim().toLowerCase() === 'duck' ? 'duck' : 'pause') as 'pause' | 'duck',
       output: {
         segmentMaxAudioMs: num(env, 'SEGMENT_MAX_AUDIO_MS', 30000),
         pcmHighWaterMs: num(env, 'PCM_HIGH_WATER_MS', 15000),

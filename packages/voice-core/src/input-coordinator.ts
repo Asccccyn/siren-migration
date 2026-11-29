@@ -54,12 +54,10 @@ export function isPlaybackBackchannel(
   context: { startedDuringPlayback: boolean; lastAssistantText?: string }
 ): boolean {
   if (!context.startedDuringPlayback) return false;
-  if (isBackchannelOnly(text)) return true;
   const cleaned = text.replace(STRIP_PUNCT_RE, '').trim();
-  if (!cleaned || !PLAYBACK_ACK_ONLY_RE.test(cleaned)) return false;
-  const assistantText = (context.lastAssistantText ?? '').trim();
-  if (assistantText && ASSISTANT_QUESTION_RE.test(assistantText)) return false;
-  return true;
+  const canAnswer = /^(嗯+|嗯哼)$/u.test(cleaned) || PLAYBACK_ACK_ONLY_RE.test(cleaned);
+  if (canAnswer) return !ASSISTANT_QUESTION_RE.test(context.lastAssistantText ?? '');
+  return isBackchannelOnly(text);
 }
 
 export function hasFloorIntent(
@@ -213,6 +211,8 @@ export class InputCoordinator {
       handoff: this.host.handoff,
       params: this.host.params,
       hooks: {
+        own: work => this.host.track?.(work),
+        onEndpointStatus: degraded => this.host.sendJson({ t: 'handoff_status', degraded }),
         onDraft: (text, revision) => {
           if (this.turn !== turn || revision <= this.lastDraftRevision) return;
           this.lastDraftRevision = revision;
@@ -233,7 +233,7 @@ export class InputCoordinator {
           }
         },
         onVoiceOff: () => {
-          if (this.turn === turn) record.metrics.mark('speech_end');
+          if (this.turn === turn) record.metrics.markSpeechEnd();
         },
         onVerifyRevoked: () => {
           if (this.turn !== turn) return;
@@ -590,6 +590,8 @@ export class InputCoordinator {
   private async finish(turn: InputTurn, record: TurnRecord, outcome: InputOutcome): Promise<void> {
     const { ledger, output } = this.host;
     if (outcome.kind === 'committed') {
+      record.metrics.mark('asr_final');
+      const verifyStarted = performance.now();
       // R02 + C06：按起声瞬间冻结的播放与对话上下文判定纯附和（不受交棒前是否已 drain 或是否启用声纹影响）
       const turnCtx = { startedDuringPlayback: this.turnStartedDuringPlayback, lastAssistantText: this.turnLastAssistantText };
       if (isPlaybackBackchannel(outcome.text, turnCtx)) {
@@ -672,7 +674,7 @@ export class InputCoordinator {
       record.transcriptAdopted = true;
       // 提交即登记：落盘期间通话若被挂断，这句已发生的话仍要留档
       ledger.noteCommitted(record);
-      record.metrics.mark('asr_final');
+      const finalSpeakerMs = this.host.verifySpeaker ? Math.round(performance.now() - verifyStarted) : null;
       // 明确舍弃先于释放旧播放：避免刚说"不要继续"又先播出旧尾句
       const target = output.interruptedTarget();
       const action = detectOutputIntent(outcome.text, { hasInterruptedResponse: target !== null }) === 'discard' ? 'discard' : 'resume';
@@ -680,7 +682,7 @@ export class InputCoordinator {
       if (prevFloor === 'ducked') {
         this.host.sendJson({ t: 'floor', action: 'unduck', input_id: outcome.inputId, reason: 'committed' });
       }
-      this.host.sendJson({ t: 'input_committed', input_id: outcome.inputId, turn_id: outcome.turnId, text: outcome.text, action });
+      this.host.sendJson({ t: 'input_committed', input_id: outcome.inputId, turn_id: outcome.turnId, text: outcome.text, action, end_pos: outcome.endPos });
       this.log.info('input_committed', {
         input_id: outcome.inputId,
         turn_id: outcome.turnId,
@@ -695,14 +697,22 @@ export class InputCoordinator {
       // 存音失败不阻塞后续回合（如实降级无 audioRef），挂断显式收口。
       const pcmBytes = outcome.pcm.reduce((sum, buf) => sum + buf.length, 0);
       const audioDurationMs = pcmBytes > 0 ? Math.round((pcmBytes / 2 / this.host.voice.inputSampleRate) * 1000) : undefined;
+      const committedAt = performance.now();
+      let archiveMs = 0;
       const archiveWork = ledger.archiveUserAudio(record).catch((err) => {
         this.log.warn('user_audio_archive_failed', { ...errorFields(err), turn_id: outcome.turnId });
-      });
+      }).finally(() => { archiveMs = Math.round(performance.now() - committedAt); });
       const prevDispatch = this.dispatchChain;
       const orderedDispatch = (async () => {
         await prevDispatch;
+        const priorWaitMs = Math.round(performance.now() - committedAt);
         await archiveWork;
         if (this.host.isEnded()) return;
+        this.log.info('input_dispatch_timing', {
+          input_id: outcome.inputId, turn_id: outcome.turnId, handoff_silence_ms: outcome.handoffSilenceMs,
+          asr_close_ms: outcome.asrCloseMs, final_speaker_ms: finalSpeakerMs, user_archive_ms: archiveMs,
+          prior_dispatch_wait_ms: priorWaitMs, committed_to_dispatch_ms: Math.round(performance.now() - committedAt)
+        });
         output.startResponse({
           turnId: outcome.turnId,
           userText: outcome.text,

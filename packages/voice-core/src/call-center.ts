@@ -7,6 +7,7 @@
  * - 活动通话数在这里维护（活动通话内不启动长时间占槽的声音设计/编码）
  */
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_LOCAL_EOU_URL, LocalAudioEndpointJudge } from './local-audio-endpoint.ts';
 import type { CallTurnAudio, RealtimeVoiceProvider, StreamAsrProvider, TtsProvider } from '@siren/contracts';
 import type { CoreBridge } from '@siren/core-bridge';
 import type { CallSessionsRepository, CallTurnsRepository } from '@siren/storage';
@@ -82,9 +83,11 @@ export function sanitizeHotwords(input: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-/** 按配置装配交棒控制器：配置语义端点服务时 degraded=false，否则使用耐心退化规则 */
+/** 装配唯一交棒控制器。配置选路与实际模型就绪分别检查。 */
 export function buildHandoffController(realtime: SirenConfig['realtime']): HandoffController {
-  const judge = realtime.handoff.judge === 'none'
+  const judge = realtime.handoff.judge === 'local'
+    ? new LocalAudioEndpointJudge(realtime.handoff.endpointUrl ?? DEFAULT_LOCAL_EOU_URL, realtime.handoff.endpointTimeoutMs ?? 400)
+    : realtime.handoff.judge === 'none'
     ? new TimingOnlyEndpointJudge()
     : realtime.handoff.judge === 'http' && realtime.handoff.endpointUrl
       ? new HttpSemanticEndpointJudge({

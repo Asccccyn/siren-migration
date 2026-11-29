@@ -14,6 +14,8 @@ export interface HealthDeps {
     storage: string;
   };
   fillerEnabled: boolean;
+  endpointMode?: string;
+  localEndpoint?: () => Promise<boolean>;
   activeCalls: () => number;
   uptimeStart: number;
   /** TTS 统一调度里排队/运行中的任务（可见等待状态） */
@@ -30,6 +32,7 @@ const LOCAL_TTS_PROBE_BOUND_MS = 1000;
 
 export function registerHealthRoute(app: FastifyInstance, deps: HealthDeps): void {
   app.get('/health', async () => {
+    const endpointReady = deps.localEndpoint?.();
     let localTts: { configured: false } | { configured: true; state: string; ok: boolean };
     if (deps.localTts) {
       const health = await bounded(deps.localTts(), LOCAL_TTS_PROBE_BOUND_MS);
@@ -47,6 +50,7 @@ export function registerHealthRoute(app: FastifyInstance, deps: HealthDeps): voi
       active_calls: deps.activeCalls(),
       // 本地推理服务的就绪状态可区分：ready / loading / error / unreachable / probe_timeout / 未选用
       local_tts: localTts,
+      handoff: { mode: deps.endpointMode, ...(endpointReady ? { ready: await endpointReady } : {}) },
       tts_queue: deps.ttsQueue()
     };
   });

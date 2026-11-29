@@ -21,6 +21,7 @@ import {
 } from '@siren/storage';
 import {
   AsyncVoicePipeline,
+  localEndpointReady,
   CallCenter,
   CallEventNotifier,
   FillerManager,
@@ -271,7 +272,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     activeCalls: () => callCenter.activeCount,
     uptimeStart: Date.now(),
     ttsQueue: () => providers.ttsScheduler.pending(),
-    localTts: providers.localTtsHealth
+    localTts: providers.localTtsHealth,
+    endpointMode: config.realtime.handoff.judge,
+    localEndpoint: config.realtime.handoff.judge === 'local' ? () => localEndpointReady(config.realtime.handoff.endpointUrl) : undefined
   });
   const voiceDesignUseRealtime = providers.active.realtimeTts === 'local' && providers.active.asyncTts !== 'local';
   const voiceDesign = new VoiceDesignService({

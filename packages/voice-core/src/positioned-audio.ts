@@ -57,6 +57,19 @@ export class PositionedAudio {
     return { fromPos, toPos };
   }
 
+  /** Clip the model's causal window to the most recent contiguous audio after a capture gap. */
+  contiguousTail(fromPos: number, toPos: number): AudioSlice {
+    for (let i = this.ranges.length - 1; i >= 0; i--) {
+      const [start, end] = this.ranges[i]!;
+      if (end <= fromPos) break;
+      if (start < toPos && this.chunks[i]!.length === 0) {
+        fromPos = Math.max(fromPos, end);
+        break;
+      }
+    }
+    return this.sliceRange(fromPos, toPos);
+  }
+
   /** 取 [fromPos, end) 的音频 */
   sliceFrom(fromPos: number): AudioSlice {
     if (this.endPos === null) return { ...EMPTY, actualFromPos: fromPos, toPos: fromPos };

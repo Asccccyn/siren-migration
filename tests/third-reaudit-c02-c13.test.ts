@@ -407,7 +407,7 @@ describe('第三轮联合复审反例回归（Siren C02/C03/C05/C06/C08/C09/C11/
     expect(hBc.sent.some((m) => m.t === 'input_state' && m.input_id === 'in_bc' && m.reason === 'backchannel_ignored')).toBe(true);
     hBc.session.destroy('test');
 
-    // C06：HttpSemanticEndpointJudge 对接 LiveKit v1.1-mini 风格 EOU 概率服务（degraded=false）
+    // Explicit text-only EOU compatibility fixture; the actual local mini consumes PCM.
     const eouSrv = await startHttpServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => { body += String(chunk); });
@@ -419,8 +419,9 @@ describe('第三轮联合复审反例回归（Siren C02/C03/C05/C06/C08/C09/C11/
       });
     });
     const judge = new HttpSemanticEndpointJudge({ url: `${eouSrv.url}/eou`, mode: 'eou', timeoutMs: 500 });
-    expect(judge.degraded).toBe(false);
+    expect(judge.degraded).toBe(true);
     expect(await judge.judgeAsync({ text: '这次旅行我准备住在。', definiteText: '这次旅行我准备住在。' })).toBe('incomplete');
+    expect(judge.degraded).toBe(false);
     expect(await judge.judgeAsync({ text: '我等一下要出门。', definiteText: '我等一下要出门。' })).toBe('complete');
   });
 

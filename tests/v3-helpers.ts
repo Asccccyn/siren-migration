@@ -169,7 +169,7 @@ export class MultiAsr implements StreamAsrProvider {
 }
 
 export interface SetupOptions {
-  asr?: MockAsr | RecordingAsr | MultiAsr;
+  asr?: StreamAsrProvider;
   tts?: TtsProvider;
   core?: CoreBridge;
   reply?: string;
@@ -193,7 +193,7 @@ export interface TestRig {
   h: SessionHarness;
   client: Client;
   core: MockCoreBridge;
-  asr: MockAsr | RecordingAsr | MultiAsr;
+  asr: StreamAsrProvider;
   db: SqliteDatabase;
   posted: CallEvent[];
   assets: VoiceAssetsRepository;
@@ -223,7 +223,7 @@ export function setup(options: SetupOptions = {}): TestRig {
   const core = (options.core ?? new MockCoreBridge({ reply: options.reply ?? '今天天气不错。我们出去走走吧。', intervalMs: 1, charsPerDelta: 2 })) as MockCoreBridge;
   // 开场机会话轮不产生正文，避免干扰用户话轮的断言
   if (core instanceof MockCoreBridge) core.replyFor = (input) => (input.trigger ? '' : undefined);
-  const asr: MockAsr | RecordingAsr | MultiAsr = options.asr ?? new MockAsrProvider({ partials: ['今天', '今天天气'], final: '今天天气怎么样？', finalDelayMs: 5 });
+  const asr: StreamAsrProvider = options.asr ?? new MockAsrProvider({ partials: ['今天', '今天天气'], final: '今天天气怎么样？', finalDelayMs: 5 });
   const h = buildSessionHarness({
     asr: asr as MockAsrProvider,
     tts: options.tts ?? new MockTtsProvider(),

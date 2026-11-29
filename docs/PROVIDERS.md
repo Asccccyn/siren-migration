@@ -16,6 +16,22 @@ interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; s
 
 实时通话侧统一经 `RealtimeVoiceProvider` 边界：`CascadeRealtimeProvider` 组合「流式 ASR + 流式 TTS」并显式声明 `inputSampleRate / outputSampleRate`；所有 TTS 推理（电话片段、语音条、声音设计、试音）共享全局 `TtsScheduler`（`local` 强制单推理槽，电话片段优先级高于语音条，活动通话期间声音设计自动排队等待）。
 
+## 本地 LiveKit v1.1-mini 端点
+
+首选组合在 `.env.example` 中显式选择腾讯实时与文件 ASR、`HANDOFF_JUDGE=local`、普通开口降音以及本地 Breeze。已有部署仍须核对正在运行的环境和声音档案，再决定发布。
+
+本机端点使用 `packages/providers/local-eou/worker.py`，模型随官方 `livekit-local-inference==0.3.0` 安装在独立 Python 3.12 环境。Siren 从固定回环地址调用，默认端口 8795。工作进程启动时预热一次，单进程同一时刻执行一次推理；忙时返回 503。每个请求只在内存中持有短音频。挂断和续说会撤销该通话的请求。已进入原生 CPU 算子的短计算可运行至本次返回，迟到结果无提交权。正常常驻进程可继续服务下一通。
+
+```sh
+python3.12 -m venv ~/Projects/siren-local-eou/venv-0.3.0
+~/Projects/siren-local-eou/venv-0.3.0/bin/python -m pip install -r packages/providers/local-eou/requirements.txt
+~/Projects/siren-local-eou/venv-0.3.0/bin/python packages/providers/local-eou/worker.py --port 8795
+```
+
+`GET /health/ready` 只查询已加载模型。Siren `GET /health` 的 `handoff.mode` 和 `handoff.ready` 可用于检查当前选路和就绪状态。`POST /v1/end-of-turn` 接收最多 32,000 个 16 kHz 单声道、PCM16 小端采样，类型为 `application/octet-stream`，`X-Turn-Samples` 表示从首次起声计算的总采样数，`X-Language` 用于读取随模型发布的阈值。响应包含固定模型身份、结束概率及阈值。工人不接收聊天文字，Siren 将该次证据绑定到当前输入、采集代次、草稿修订和停顿。来源见 [LiveKit 发布说明](https://community.livekit.io/t/we-just-released-livekit-turn-detector-v1-1-and-v1-1-mini/2602) 和 [官方采样适配](https://github.com/livekit/eot-bench)。
+
+`HANDOFF_JUDGE=http` 为显式配置的文字判定服务。云端 LiveKit 完整版带音频及对话上下文，是独立质量对照选项。当前默认音频推理以回环地址为边界。切换供应商、上传私人录音和真实收费验收需另行授权。
+
 ## 本地 Breeze TTS 2 MLX（packages/providers/local-tts）
 
 - **进程边界**：独立本地推理服务，仅监听本机回环地址（默认 `LOCAL_TTS_URL=http://127.0.0.1:8793`、`LOCAL_TTS_WS_URL=ws://127.0.0.1:8794`）。浏览器与手机绝不直连本地模型；配置校验强制拒绝非回环地址，并要求显式锁定 `LOCAL_TTS_SERVER_REVISION` 与 `LOCAL_TTS_MODEL_REVISION`，缺项直接报错，**永不静默回落到火山 TTS**。

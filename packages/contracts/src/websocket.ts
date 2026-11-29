@@ -201,7 +201,8 @@ export type ServerWsMessage =
   | { t: 'input_state'; input_id: string; state: InputState; reason?: string }
   /** 当前草稿快照（替换语义）：revision 单调递增，旧 revision 一律丢弃 */
   | { t: 'draft'; input_id: string; revision: number; text: string }
-  | { t: 'input_committed'; input_id: string; turn_id: string; text: string; action: 'resume' | 'discard' }
+  | { t: 'handoff_status'; degraded: boolean }
+  | { t: 'input_committed'; input_id: string; turn_id: string; text: string; action: 'resume' | 'discard'; end_pos?: number }
   | { t: 'model_state'; state: ModelExecState; response_id?: string }
   | { t: 'reply'; response_id: string; text: string; emotion?: SirenEmotion }
   | {

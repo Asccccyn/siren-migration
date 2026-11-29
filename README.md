@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-29 候选构建，尚待生产发布。新安装首选腾讯 ASR、本地 LiveKit v1.1-mini 和 Breeze。声学证据走正式交棒链，统一采样边界处理续说、声纹与手机回执。安装、就绪检查和跨仓职责见 [Provider 说明](docs/PROVIDERS.md) 和 [架构说明](docs/ARCHITECTURE.md)。
+
 - 2026-11-28（**已部署并重启**，太平洋时间 02:56 验收，代码 `9617a5d` / 提交 `3d097e9`，发布目录 `~/Projects/siren-releases/joint-20261128-3d097e9`，版本 1.2.0，库 v7）：按 `oído → Superposition → Mariposa → estómago Content/Host → Siren` 顺序完成三仓配套切服（配套 oído `joint-20261128-b23dd07`、estómago `joint-20261128-c98b8c74`）。以 `NODE_ENV=production` 启动在 `127.0.0.1:8790`，沿用现役 `.env`（火山默认链路、`FILLER_ENABLED=false`、`ENVIRONMENT_ENABLED=false`、`OIDO_SPEAKER_VERIFY_ENABLED=false`、`local_tts.configured=false`），数据仍指向 `~/Projects/siren/data`，日志 `~/Projects/siren/data/logs/siren.log`。`/health` 与 `/` 返回 200，`call_turns`/`voice_assets` 计数（121/191）与切前备份 `~/Backups/joint-siren-calendar-20261128-021135` 一致；真机通话/声纹/本地 TTS 待后续实测与授权开启。
 
 - 2026-11-28（**本地验证，未部署，需与 estómago `8c20387b` / oído `c40e3dc` 同批配套切服**，代码 `9617a5d`，版本 1.2.0）：完成 2026-11-28 独立三仓联合复审全部 S 侧缺陷（D01–D10、D12、D14、D16、D18）定向修复——`HandoffController`/`InputTurn` 将语义未完与明确等待前置到标点之前（“因为……”/“我觉得……”/“我想说的是：”不抢发）并在 ASR `final` 后二次复核；协议新增 `server_floor_control` 与 `floor(pause|resume)` 帧，将候选起声、早段声纹核验、正式停播与最终提交解耦，开启本人门禁时 `bystander` 与 `unknown`（含 `no_enrollment`/`too_short`/超时）均禁止提交，且 `verifying` 期间回合保持开放可无缝撤验续说；`HttpCoreBridge.cancel` 经 `POST /v1/chat/stream/cancel` 将用户硬挂断贯穿至宿主在途模型；`CallOutputQueue` 施加严格 FIFO 栅栏（杜绝 `A1→B1→A2` 串序）、`interruptedTarget` 正序锁定队头旧回复 A、`DISCARD_RE` 移除“停一下”临时暂停、未封口流丢弃时立即停播并等流收口后完整落库；模型流读取器改为同步暂存与水位解耦；`ResponsePlan.settle` 如实核算片段播放失败并在结算后释放完整计划与实时指标对象；本地 TTS 异常关闭前先吐出已攒完整帧、`designVoice` 严校 `completeness==='complete'`、长语音条分段并共享单槽调度器；删除伪造 `onBystanderSpeech` 观察，环境观察带 `scope_key` 与临时留存并在中止/挂断时调 oído `/v1/analyses:cancel-by-key` 清理；`media_ready(blocked)` 延迟开场话轮直至输出就绪；`scripts/ws-smoke.mjs` 与 `docs/REALTIME_PROTOCOL.md` 升级至 v3 并标注 README 历史 v2 段落。验证：`tsc --noEmit` 0 错误、`pnpm build` 通过、`VOLC_REAL_INTEGRATION=0 vitest` **410 通过 / 2 跳过（66 文件）**；未切生产，真机降噪/回声、真人声纹标定与 Breeze 持续通话性能余量待后续验证。
@@ -21,9 +23,9 @@
 > Siren 是耳朵和嘴巴，不是第二个大脑。
 > ASR / TTS / 异步语音 / 实时通话 / MCP；Core继续拥有人格、记忆与聊天历史。
 
-> 以下 v2 段落（含“直接开口打断”与 `protocol=2`）仅对应**现役已部署 1.1.1** 的历史行为；当前候选分支已升级至 **v3（`WS_PROTOCOL_VERSION = 3`、`server_floor_control`、只暂停不取消）**，详见 [实时协议 v3](docs/REALTIME_PROTOCOL.md)。
+> 以下 v2 段落保留作历史版本说明。当前通话采用 v3；普通开口降音，明确暂停保留游标，舍弃或挂断按目标取消。见 [实时协议](docs/REALTIME_PROTOCOL.md)。
 
-现役 1.1.1（v2）历史行为说明：协商成功后，AI思考/播放期间确认近端语音，先在本地作废旧输出并停播，再取消旧轮、接纳新输入。手动徽章和PTT保留。服务端不支持新能力时明确显示“仅支持手动打断”。
+1.1.1（v2）历史行为说明：协商成功后，AI思考/播放期间确认近端语音，先在本地作废旧输出并停播，再取消旧轮、接纳新输入。手动徽章和PTT保留。服务端不支持新能力时明确显示“仅支持手动打断”。
 
 **能力口径**：本地逻辑、合成回声、假Provider及回环协议已验证；iPhone外放、真实供应商的后继轮识别和真实Core中断语义本批未执行。实现代码不等于已经达到GPT语音的设备体验。详见 [交接记录](docs/HANDOFF_1012.md)。
 

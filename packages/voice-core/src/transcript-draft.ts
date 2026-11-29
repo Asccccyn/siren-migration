@@ -18,7 +18,6 @@ interface StreamSegments {
 export class TranscriptDraft {
   private readonly streams = new Map<number, StreamSegments>();
   private revisionCount = 0;
-  private lastText = '';
   /** 任一条识别流以退化结果（等终稿超时或异常断线）收口：文字可用，但不是完整听取 */
   degraded = false;
   degradedReason: string | null = null;
@@ -57,27 +56,25 @@ export class TranscriptDraft {
   applyResult(streamIndex: number, segments: AsrSegment[]): void {
     const entry = this.streams.get(streamIndex);
     if (entry?.sealed) return; // 已收齐终稿的流不再被迟到结果改写
-    this.streams.set(streamIndex, { segments: normalizeSnapshot(segments), sealed: false });
-    this.bump();
+    this.update(streamIndex, normalizeSnapshot(segments), false);
   }
 
   /** 一条识别流的终稿：固定它负责的分句并封口 */
   sealStream(streamIndex: number, result: TranscriptResult): void {
-    const definite = result.segments.filter((segment) => segment.definite && segment.text);
-    this.streams.set(streamIndex, { segments: definite.length > 0 ? definite : result.text ? [
-      { key: 'final', text: result.text, definite: true }
-    ] : [], sealed: true });
+    const adopted = result.finality === 'degraded' ? normalizeSnapshot(result.segments) :
+      result.segments.filter(segment => segment.definite && segment.text);
+    this.update(streamIndex, adopted.length ? adopted : result.text ? [
+      { key: 'final', text: result.text, definite: result.finality !== 'degraded' }
+    ] : [], true);
     if (result.finality === 'degraded') {
       this.degraded = true;
       this.degradedReason = result.degradedReason ?? this.degradedReason ?? 'asr_degraded';
     }
-    this.bump();
   }
 
   /** 丢弃一条识别流的草稿（该流失败/作废，且没有可用终稿） */
   dropStream(streamIndex: number): void {
-    this.streams.delete(streamIndex);
-    this.bump();
+    if (this.streams.delete(streamIndex)) this.revisionCount += 1;
   }
 
   /** 全部固定后的最终分句（按流序） */
@@ -91,12 +88,17 @@ export class TranscriptDraft {
     return out;
   }
 
-  private bump(): void {
-    const text = this.text;
-    if (text !== this.lastText) {
-      this.lastText = text;
-      this.revisionCount += 1;
-    }
+  private update(index: number, segments: AsrSegment[], sealed: boolean): void {
+    const previous = this.streams.get(index);
+    const same = previous?.sealed === sealed && previous.segments.length === segments.length &&
+      segments.every((s, i) => {
+        const old = previous.segments[i]!;
+        return s.key === old.key && s.text === old.text && s.definite === old.definite &&
+          s.startMs === old.startMs && s.endMs === old.endMs;
+      });
+    if (same) return;
+    this.streams.set(index, { segments: segments.map(s => ({ ...s })), sealed });
+    this.revisionCount += 1;
   }
 }
 

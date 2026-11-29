@@ -17,6 +17,12 @@ export class LatencyTracker {
   }
 
 
+  /** Each accepted continuation replaces the previous pause as the latency origin. */
+  markSpeechEnd(): void {
+    this.marks.set('speech_end', performance.now());
+    this.marks.delete('asr_final');
+  }
+
   markEnd(at: number = performance.now()): void {
     this.mark('turn_end', at);
   }

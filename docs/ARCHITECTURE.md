@@ -29,7 +29,7 @@ Siren 是独立语音能力层，只负责：
 
 ## 2. 单进程部署
 
-v1 只有一个 Node 进程（`apps/server`），统一挂载：
+语音业务由一个 Node 进程（`apps/server`）承载，模型推理可使用单独的本机进程。主要入口如下。
 
 | 能力 | 入口 |
 |---|---|
@@ -51,34 +51,39 @@ Cloudflare Tunnel：`voice.example.invalid → http://127.0.0.1:8790`。
 | `packages/telemetry` | 结构化日志（credential 词段脱敏 + 指标白名单）+ 延迟采集 |
 | `packages/storage` | SQLite（voice_assets / call_sessions / call_turns）+ R2 / 本地对象存储 |
 | `packages/core-bridge` | 对接Peer Core（HttpCoreBridge / MockCoreBridge） |
+| `packages/providers/tencent-asr` | 腾讯实时 WS 和极速版录音文件识别 |
+| `packages/providers/local-eou` | 只提供本机声学端点概率的工作进程 |
+| `packages/providers/local-tts` | Breeze 合成及音色配方映射 |
 | `packages/providers/volc-asr` | 火山批量（auc one-shot）+ 流式（v3 sauc 大模型）识别 |
 | `packages/providers/volc-tts` | 火山批量合成 + v3 双向流式（bidirection）合成 |
 | `packages/providers/elevenlabs-tts` | ElevenLabs 可替换 TTS（显式格式映射 + /stream 流式） |
 | `packages/providers/mock` | 开发 / 测试 Mock |
-| `packages/voice-core` | VoiceService、CallSession、状态机、切句、Filler、Token、配置、ReplyPipeline、CascadeRealtimeProvider |
+| `packages/voice-core` | VoiceService、CallSession、状态机、切句、Filler、Token、配置、InputTurn、OutputEngine、CascadeRealtimeProvider |
 | `apps/server` | Fastify应用、REST/WS/MCP、OAuth注册/授权/可靠撤销、维护者授权管理 |
-| `apps/web` | 候选语音、VoiceTurnCoordinator、播放参考残差、stream router与播放进度；协商后可语音打断 |
+| estómago `apps/web/react` | 正式通话前端的候选采集、唯一播放队列和媒体回执 |
 
-## 4. 关键设计约束
+## 4. 通话职责和模型选择
 
-1. **MCP 与 REST 复用同一个 `VoiceService`** —— `apps/server` 的路由与 MCP 工具都只做参数翻译，不写业务逻辑。
-2. **Provider 全部通过 Adapter** —— 业务层只见 `AsrProvider` / `TtsProvider` 接口；火山、ElevenLabs 细节封在各 provider 包内。
-3. **CallSession 显式状态机** —— `IDLE → LISTENING → ENDING → THINKING → SPEAKING → LISTENING`（正常结束 speaking→listening 直达）；`interrupting` 只用于真实打断。
-4. **关联语音打断** —— 客户端先作废旧input/输出再停播，服务端按目标身份幂等取消并接纳新ASR；旧清理不挡新输入。TTS批量/流式均传播signal，火山session CancelSession不误杀共享连接。Core原文、已发送句子与客户端播放进度分开，不冒称已听。
-5. **双重句首保护** —— 客户端按候选确认窗增长的有界pre-roll，ACK后按序提交；服务端ASR prebuffer覆盖建连期。minSpeech用于结束有效性，不延长打断确认。
-6. **聊天历史唯一真源在 Core** —— Siren 的 `call_turns` 只是通话元数据（含延迟指标），不是第二套聊天历史。电话必须绑定网页当前 conversation（POST /v1/calls 必填 conversation_id，token 冻结，callId ≠ conversationId）。
-7. **降级链** —— 零PCM的ProviderError允许一次Batch fallback，signal贯通上游；已有PCM不重播。失败仍保留已收到文本；原生stream错误会明确失败，不冒称所有错误都触发batch。
-8. **下行 Stream Identity（协议 v2）** —— 每轮 TTS 输出独立 `output_stream_id`；每个二进制帧前有 `{t:pcm, stream_id, sequence, rate, bytes}` 头；旧流迟到 chunk 丢弃、被打断流不复活；`playback_drained` 基于真实播放结束，服务端 4s 超时兜底。
-9. **采样率全链路保留** —— Provider chunk 携带真实 sampleRate；`pcm` 头 rate 与二进制帧一致；ready 帧的 audio 契约来自 RealtimeVoiceProvider 边界。
-10. **幂等与 fail-closed** —— voice_assets 的 object key 含 asset_id（并发同 message_id 落败者不会误删 winner 对象）；生产启动强制 SIREN_INTERNAL_TOKEN + 显式 SIREN_SIGNING_SECRET + R2 半配置阻断（SIREN_ALLOW_MOCK_IN_PRODUCTION 只豁免 mock provider）。
-11. **Provider 边界** —— CallCenter 经 `CascadeRealtimeProvider`（流式 ASR + 流式 TTS 组合）装配会话；未来 speech-to-speech 模型实现 `RealtimeVoiceProvider` 即可整体替换，CoreBridge / conversation 所有权不动。
+| 阶段 | 正本及实际行为 |
+|---|---|
+| 采集与播放 | estómago 前端持续采集 16 kHz 单声道，上传有位置的 PCM 和声学事件。普通开口在协商的 duck 模式降低输出增益，真实播放游标继续前进。明确暂停才冻结游标，明确舍弃才终结指定的音频计划。 |
+| 输入与交棒 | Siren 的 `InputTurn` 持有同一逻辑输入的音频、供应商分句及修订。各流按其边界合并，文字、分句身份、时间或稳定状态变化推进 revision。只有 `HandoffController` 能决定进入收尾；本人核验和最终文本确认后才提交一次。 |
+| 声纹与环境 | oído 持有本人模板、声纹核验及环境分析证据。已核实本人之后的新声段可先缓存，确认本人再按位置送 ASR，旁人的区间从本人转写和归档中排除。环境保留其独立证据与有效期。 |
+| 语义端点 | 首选本机 CPU LiveKit v1.1-mini。Siren 在 VAD 的停顿起点同时获取声学证据与流式转写。mini 只读取最近最多 2 秒有效 PCM 及本轮自首次起声的采样数，使用模型随附的语言阈值。明确等待与明显未完成表达受保护。 |
+| 对话与输出 | estómago 拥有用户消息、同会话执行顺序、工具与模型正本。Siren 以稳定回复/分段标识调度合成和真实播放回执。旧音频可在新轮生成时继续播，前序流封口并到达播放终态才解除顺序屏障。 |
+
+部署配置首选腾讯电话流与文件识别、本地 LiveKit 端点、Breeze TTS。声线必须绑定可重建的本地档案。现有环境的 TTS 选路与凭据在独立发布步骤处理。Qwen3-ASR-1.7B MLX 在端点稳定后作为隔离质量对照，0.6B 用于资源与性能对照。Mariposa 的 Qwen Embedding 继续承担 Recall，estómago 的 EmbeddingGemma 继续承担图文索引。这两个检索模型按现状驻留。
+
+单条识别结果可以修订。同一条供应商流内可用后续音频修订临时文字；云连接因长静音滚动后，旧流封存的前缀仍由旧流负责。分句、物理流关闭与用户交棒分别结算。用户音频较早结束但提交回执仍在途时，协议使用提交采样截止位置去重并认领真正的新语音。
+
+本机端点不可用时保留输入和界面状态。可选云端对照须单独授权上传与费用。电话中 Sol 继续由宿主抑制。独立工作进程只负责声学推理或 TTS，共享的业务调用仍由一个 Siren 通话 owner 驱动。
 
 ## 5. 数据
 
 - SQLite（`data/siren.db`，WAL）：`voice_assets`（message_id 唯一索引支持幂等）、`call_sessions`、`call_turns`。
 - 对象存储：配置 R2_* 时用 Cloudflare R2（private + presigned URL）；否则回退本地磁盘 `data/objects/`，通过 `/v1/assets/*` 的 HMAC 签名 URL 代理，访问模型与 R2 一致。
 - Object Key：`voice/{YYYY}/{MM}/{conversation_id}/{message_id}/{asset_id}/audio.{ext}`及仅投递元数据的meta.json。filler位于fillers/{profile}/{category}，manifest记录来源与完成态。
-- 实时 PCM 默认不落对象存储，只保存 transcript 与指标。
+- 通话可归档用户原声、回复音频和分段播放事实。端点的推理请求仅保留短期内存；环境原声和可限期查回的去音频摘要由 oído 各自收口。
 
 ## 6. 安全
 
@@ -92,7 +97,7 @@ Cloudflare Tunnel：`voice.example.invalid → http://127.0.0.1:8790`。
 
 启动：加载 `.env` → 建目录 → 清理过期临时文件 → 生产配置校验（Mock 禁入生产）→ 打开 SQLite（自动迁移）→ 监听。
 
-关停：SIGINT/SIGTERM → `CallCenter.destroyAll()`（逐会话 destroy：取消 ASR/LLM/TTS）→ Fastify close → SQLite close。
+关停：SIGINT/SIGTERM → `CallCenter.shutdown()`（逐会话 destroy：取消 ASR/LLM/TTS）→ Fastify close → SQLite close。
 
 ## 8. 数据与运行边界（1012）
 
@@ -100,4 +105,4 @@ SQLite新正文/转写/供应商音色ID字段加密，旧明文只兼容读取�
 
 OAuth撤销立即内存拒绝并等待串行原子写完成才应答；文件损坏/不可读使初始化失败，首次无文件允许初始化。删除/回滚状态文件会改变安全状态，运维不得把它当无损重置。本设计为单进程，不宣称多实例或断电恢复验收。
 
-语音打断源码和本地协议验证已实现；外放声学与真实设备未验收。客户端仅显示协商得到的模式；不支持时为明确手动兼容模式。Core与设备的真实表现不由源码存在推断。
+真机外放回声、本人声纹阈值与实际云端识字质量按手机和有授权样本独立验收。

@@ -14,7 +14,8 @@ import type { AsrStreamHandlers, InputState, StreamAsrOptions, StreamAsrProvider
 import { errorFields, type Logger } from '@siren/telemetry';
 import { AsrPrebufferOverflowError, PrebufferedAsrSession } from './asr-prebuffer.ts';
 import type { CaptureGuard } from './capture-guard.ts';
-import type { EndpointJudgeContext, EndpointVerdict, HandoffController } from './handoff-controller.ts';
+import { PauseEvidence } from './pause-evidence.ts';
+import type { EndpointJudgeContext, EndpointJudgeInput, EndpointVerdict, HandoffController } from './handoff-controller.ts';
 import { PositionedAudio } from './positioned-audio.ts';
 import { TranscriptDraft } from './transcript-draft.ts';
 
@@ -33,11 +34,15 @@ export type InputOutcome =
       pcm: Buffer[];
       audioFromPos: number;
       endPos: number;
+      handoffSilenceMs: number | null;
+      asrCloseMs: number;
     }
   | { kind: 'cancelled'; inputId: string; reason: InputCancelReason; pcm: Buffer[]; audioFromPos: number }
   | { kind: 'failed'; inputId: string; code: InputFailCode; pcm: Buffer[]; audioFromPos: number };
 
 export interface InputTurnHooks {
+  own?(work: Promise<unknown>): void;
+  onEndpointStatus?(degraded: boolean): void;
   onDraft(text: string, revision: number): void;
   /** 最后一段有声结束（声学事实，用于延迟口径） */
   onVoiceOff?(): void;
@@ -94,15 +99,15 @@ export class InputTurn {
   /** C11：本回合最后一次起声/有声的采样位置，用于交叉回执期间防止重复起声 */
   private lastVoicedStartPos = 0;
   /** C12：早窗已认过本人后新起声的暂存区（有界核验期间暂缓交棒，非本人则回退原静音时钟） */
-  private provisionalResume: { startPos: number; priorUnvoicedFromPos: number; endedPos: number | null } | null = null;
+  private provisionalResume: { startPos: number; priorUnvoicedFromPos: number; endedPos: number | null; newStream: StreamSlot | null } | null = null;
   /** C12：当前持续声已核验为非本人背景，在其转无声前不重置本人静音时钟 */
   private ignoredBgActive = false;
+  private readonly rejectedRanges: Array<{ from: number; to: number }> = [];
   /** C12：已确认本人的有效音频截止位置（剔除末尾被拒的背景测试音） */
   private ownerAudioCutoffPos: number | null = null;
   /** C06：异步语义端点判定缓存与取消句柄 */
-  private semanticCache: { key: string; verdict: EndpointVerdict } | null = null;
-  private semanticPendingKey: string | null = null;
-  private semanticAbort: AbortController | null = null;
+  private readonly predictions: PauseEvidence;
+  private firstSpeechPos = 0;
   private wantsRoll = false;
   private finalizeGeneration = 0;
   private pendingTurnId: string | null = null;
@@ -121,6 +126,7 @@ export class InputTurn {
       hooks: InputTurnHooks;
     }
   ) {
+    this.predictions = new PauseEvidence(work => deps.hooks.own?.(work));
     this.inputId = deps.inputId;
     this.log = deps.logger.child({ component: 'input-turn', call_id: deps.callId, input_id: deps.inputId });
     this.audioFromPos = 0;
@@ -174,9 +180,13 @@ export class InputTurn {
     this.provisionalResume = null;
     this.ignoredBgActive = false;
     this.ownerAudioCutoffPos = null;
+    const position = this.currentAudioPosition;
+    if (this.current?.state === 'open') this.feedVerifiedTo(this.current, position);
+    else this.resumeStream(pending.startPos, Date.now());
     if (pending.endedPos !== null) {
       this.voiced = false;
       this.unvoicedFromPos = pending.endedPos;
+      this.deps.hooks.onVoiceOff?.();
       if (this.state === 'open') this.evaluateHandoff();
     } else {
       this.voiced = true;
@@ -190,8 +200,15 @@ export class InputTurn {
     const pending = this.provisionalResume;
     if (!pending || this.state === 'done') return;
     this.provisionalResume = null;
+    if (pending.newStream) {
+      pending.newStream.state = 'cancelled';
+      pending.newStream.session.abort();
+      this.draft.dropStream(pending.newStream.index);
+      if (this.current === pending.newStream) this.current = null;
+    }
     this.unvoicedFromPos = pending.priorUnvoicedFromPos;
-    this.ownerAudioCutoffPos = this.ownerAudioCutoffPos ?? pending.priorUnvoicedFromPos;
+    this.ownerAudioCutoffPos ??= pending.startPos;
+    this.rejectedRanges.push({ from: pending.startPos, to: pending.endedPos ?? this.currentAudioPosition });
     this.ignoredBgActive = pending.endedPos === null;
     this.voiced = false;
     if (this.state === 'open') this.evaluateHandoff();
@@ -210,6 +227,7 @@ export class InputTurn {
     if (this.state === 'done') return false;
     this.state = 'done';
     this.finalizeGeneration += 1;
+    this.predictions.invalidate();
     this.abortStreams();
     return true;
   }
@@ -237,6 +255,7 @@ export class InputTurn {
     const slice = guard.sliceFrom(requestedFrom);
     this.audioFromPos = slice.actualFromPos;
     this.streamBoundaryPos = slice.actualFromPos;
+    this.firstSpeechPos = onsetPos;
     this.lastVoicedStartPos = onsetPos;
     if (slice.missingSamples > 0) {
       // 环形缓存没能保住全部引导音：如实记录（不补静音冒充完整）
@@ -255,9 +274,19 @@ export class InputTurn {
       return false;
     }
     this.audio.append(pcm, range.fromPos);
-    if (this.current?.state === 'open' && !this.ignoredBgActive) {
-      this.current.session.feed(pcm);
-      this.current.fedToPos = range.toPos;
+    if (this.ignoredBgActive) {
+      this.rejectedRanges[this.rejectedRanges.length - 1]!.to = range.toPos;
+    } else if (!this.provisionalResume && this.current?.state === 'open') {
+      const slot = this.current;
+      // E sends PCM before its matching VAD edge. In a verified speaker's pause, keep
+      // the newest frame until the next frame or voice edge resolves its ownership.
+      const guardedPause = !this.voiced && this.deps.hooks.shouldDeferResumeVerification?.();
+      if (!guardedPause && slot.fedToPos === range.fromPos) {
+        slot.session.feed(pcm);
+        slot.fedToPos = range.toPos;
+      } else {
+        this.feedVerifiedTo(slot, guardedPause ? range.fromPos : range.toPos);
+      }
       this.considerRoll();
     }
     if (this.state === 'open') this.evaluateHandoff();
@@ -268,8 +297,14 @@ export class InputTurn {
   onVoice(voiced: boolean, pos: number, now: number): void {
     if (this.state === 'done') return;
     if (voiced) {
+      this.predictions.invalidate();
       this.everVoiced = true;
       this.lastVoicedStartPos = Math.max(this.lastVoicedStartPos, pos);
+      if (this.state === 'finalizing' || this.state === 'verifying') {
+        const wasVerifying = this.state === 'verifying';
+        this.revokeFinalize();
+        if (wasVerifying) this.deps.hooks.onVerifyRevoked?.();
+      }
       // C12：早窗已确认本人后，在静音期间再次出现声音不立即清零本人静音时钟；
       // 先在有界核验区间暂缓交棒，由协调器独立核验该新区间。
       if (
@@ -282,11 +317,18 @@ export class InputTurn {
         this.provisionalResume = {
           startPos: pos,
           priorUnvoicedFromPos: this.unvoicedFromPos,
-          endedPos: null
+          endedPos: null,
+          newStream: null
         };
         this.ignoredBgActive = false;
         this.voiced = true;
-        if (this.current?.state !== 'open') this.resumeStream(pos, now);
+        if (this.current?.state !== 'open') {
+          // Open the transport immediately after a rolled/finalizing stream, but hold
+          // all audio until the new interval is confirmed. A rejected empty stream is retired.
+          const from = Math.max(this.streamBoundaryPos, pos - this.samplesFor(this.deps.params.onsetLeadInMs));
+          this.openStream(from, null, from, now);
+          this.provisionalResume.newStream = this.current;
+        }
         this.deps.hooks.onProvisionalResume?.(pos);
         return;
       }
@@ -295,21 +337,14 @@ export class InputTurn {
       this.provisionalResume = null;
       this.ownerAudioCutoffPos = null;
       this.unvoicedFromPos = null;
-      this.abortSemanticJudge();
-      if (this.state === 'finalizing') {
-        this.revokeFinalize();
-      } else if (this.state === 'verifying') {
-        // D03：声纹核验尚未落定期间她再次起声——立即撤销待提交状态、中止旧核验并续开新流，
-        // 中间已到达的 PCM 全部保留在 this.audio 中，按边界零漏音续接同一回合
-        this.revokeFinalize();
-        this.deps.hooks.onVerifyRevoked?.();
-      }
       if (this.state === 'open' && this.current?.state !== 'open') this.resumeStream(pos, now);
       if (this.state === 'open') this.deps.hooks.onState('speech');
       return;
     }
     if (this.ignoredBgActive) {
       // 已被拒的持续背景音结束：保持原有效本人静音边界不变
+      const rejected = this.rejectedRanges[this.rejectedRanges.length - 1]!;
+      rejected.to = Math.max(rejected.from, pos);
       this.ignoredBgActive = false;
       this.voiced = false;
       if (this.state === 'open') this.evaluateHandoff();
@@ -349,7 +384,7 @@ export class InputTurn {
     if (this.state === 'done') return;
     this.state = 'done';
     this.finalizeGeneration += 1;
-    this.abortSemanticJudge();
+    this.predictions.invalidate();
     this.abortStreams();
     this.deps.hooks.onDone({ kind: 'cancelled', inputId: this.inputId, reason, pcm: this.collectPcm(), audioFromPos: this.audioFromPos });
   }
@@ -358,7 +393,7 @@ export class InputTurn {
   destroy(): void {
     this.state = 'done';
     this.finalizeGeneration += 1;
-    this.abortSemanticJudge();
+    this.predictions.invalidate();
     this.abortStreams();
   }
 
@@ -415,8 +450,8 @@ export class InputTurn {
             return;
           }
           this.log.warn('asr_connect_failed_retry', { stream_index: slot.index, ms: Date.now() - connectStartedAt, timeout: isTimeout });
-          const slice = this.audio.sliceFrom(fromPos);
-          this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now, attempt + 1);
+          const bytes = Buffer.concat(this.acceptedAudio(fromPos, slot.fedToPos));
+          this.openStream(fromPos, bytes, slot.fedToPos, now, attempt + 1);
           return;
         }
         this.log.info('asr_session_ready', {
@@ -438,8 +473,8 @@ export class InputTurn {
   /** 无声期间连接已释放，重新起声：从这段起声的引导音处开新流接续 */
   private resumeStream(onsetPos: number, now: number): void {
     const fromPos = Math.max(this.streamBoundaryPos, onsetPos - this.samplesFor(this.deps.params.onsetLeadInMs));
-    const slice = this.audio.sliceFrom(fromPos);
-    this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now);
+    const toPos = this.currentAudioPosition;
+    this.openStream(fromPos, Buffer.concat(this.acceptedAudio(fromPos, toPos)), toPos, now);
   }
 
   private considerRoll(): void {
@@ -493,76 +528,64 @@ export class InputTurn {
   }
 
   private evaluateHandoff(): void {
-    if (this.provisionalResume !== null) return;
-    if (this.unvoicedFromPos === null) return;
-    const position = this.deps.guard.position;
+    if (this.provisionalResume || this.unvoicedFromPos === null || this.state !== 'open') return;
+    const { handoff, guard, hooks } = this.deps;
+    const position = guard.position;
     const silenceMs = this.msFor(position - this.unvoicedFromPos);
-    const text = this.draft.text;
-    const definiteText = this.draft.definiteText;
-    const context = this.deps.hooks.getHandoffContext?.();
-
-    let overrideVerdict: EndpointVerdict | undefined;
-    if (this.deps.handoff.hasAsyncJudge && text.trim().length > 0) {
-      const cacheKey = `${this.draft.revision}:${definiteText}`;
-      if (this.semanticCache?.key === cacheKey) {
-        overrideVerdict = this.semanticCache.verdict;
-      } else {
-        this.requestAsyncSemanticJudge(cacheKey, text, definiteText, context);
-        this.deps.hooks.onState('thinking_wait');
+    const input: EndpointJudgeInput = {
+      text: this.draft.text,
+      definiteText: this.draft.definiteText,
+      context: hooks.getHandoffContext?.()
+    };
+    const window = handoff.audioWindowSamples;
+    let evidence: EndpointVerdict | undefined;
+    if (handoff.hasAsyncJudge && (window || input.text.trim())) {
+      // Once the context is all silence the model has no new prosody to score. Keep the last
+      // observation and wait for real speech; never feed a rejected speaker to the endpoint.
+      const at = window ? Math.min(position, this.ownerAudioCutoffPos ?? Infinity,
+        this.unvoicedFromPos + this.samplesFor(1_500)) : this.unvoicedFromPos;
+      const key = `${this.unvoicedFromPos}:${this.draft.revision}`;
+      evidence = this.predictions.observe(key, at, this.samplesFor(200), signal => {
+        if (window) {
+          let from = Math.max(this.firstSpeechPos, at - window);
+          for (let i = this.rejectedRanges.length - 1; i >= 0; i--) {
+            const rejected = this.rejectedRanges[i]!;
+            if (rejected.from >= at) continue;
+            from = Math.max(from, rejected.to);
+            break;
+          }
+          const slice = this.audio.contiguousTail(from, at);
+          if (this.deps.params.sampleRate !== 16_000 || slice.missingSamples || !slice.audio.length) {
+            return Promise.resolve('uncertain');
+          }
+          input.audio = { pcm: slice.audio, turnSamples: at - this.firstSpeechPos, language: this.deps.language };
+        }
+        return this.predict(input, signal);
+      }, () => this.evaluateHandoff());
+      if (evidence === undefined) {
+        hooks.onState('thinking_wait');
         return;
       }
     }
-
-    const evaluation = this.deps.handoff.evaluate({ text, definiteText, context }, silenceMs, overrideVerdict);
-    this.deps.hooks.onState(evaluation.state);
+    const evaluation = handoff.evaluate(input, silenceMs, evidence);
+    hooks.onState(evaluation.state);
     if (evaluation.action === 'cancel_empty') {
-      // 有在途识别流时必须先 end() 收齐终稿，避免"嗯/好/对"等短词尚未出 partial 就被误判成空噪声；
-      // 终稿仍为空或连接超时会在 beginFinalize 里如实按 no_speech / asr_timeout 收口
       if (this.current?.state === 'open') void this.beginFinalize();
       else this.cancel('no_speech');
     } else if (evaluation.action === 'handoff') {
-      void this.beginFinalize();
+      void this.beginFinalize({ acousticComplete: !!window && evidence === 'complete' });
     }
   }
 
-  private requestAsyncSemanticJudge(
-    cacheKey: string,
-    text: string,
-    definiteText: string,
-    context: EndpointJudgeContext | undefined
-  ): void {
-    if (this.semanticPendingKey === cacheKey) return;
-    this.abortSemanticJudge();
-    const controller = new AbortController();
-    this.semanticAbort = controller;
-    this.semanticPendingKey = cacheKey;
-    void this.deps.handoff
-      .judgeVerdictAsync({ text, definiteText, context }, controller.signal)
-      .then((verdict) => {
-        if (controller.signal.aborted || this.state !== 'open') return;
-        if (this.semanticPendingKey !== cacheKey) return;
-        this.semanticPendingKey = null;
-        this.semanticAbort = null;
-        this.semanticCache = { key: cacheKey, verdict };
-        if (this.state === 'open' && this.unvoicedFromPos !== null) {
-          this.evaluateHandoff();
-        }
-      })
-      .catch(() => {
-        if (this.semanticPendingKey === cacheKey) {
-          this.semanticPendingKey = null;
-          this.semanticAbort = null;
-        }
-      });
+  private async predict(input: EndpointJudgeInput, signal: AbortSignal): Promise<EndpointVerdict> {
+    const { handoff, hooks } = this.deps;
+    const previous = handoff.degraded;
+    const verdict = await handoff.judgeVerdictAsync(input, signal);
+    if (!signal.aborted && previous !== handoff.degraded) hooks.onEndpointStatus?.(handoff.degraded);
+    return verdict;
   }
 
-  private abortSemanticJudge(): void {
-    this.semanticAbort?.abort();
-    this.semanticAbort = null;
-    this.semanticPendingKey = null;
-  }
-
-  private async beginFinalize(opts?: { forced?: boolean; respectExplicitWait?: boolean }): Promise<void> {
+  private async beginFinalize(opts?: { forced?: boolean; respectExplicitWait?: boolean; acousticComplete?: boolean }): Promise<void> {
     if (this.state !== 'open') return;
     this.state = 'finalizing';
     const generation = ++this.finalizeGeneration;
@@ -570,6 +593,8 @@ export class InputTurn {
     this.deps.hooks.onState('finalizing');
     // 候选音频截止位置：此后到达的发言若在不可撤销点之前，撤销本次交棒
     const cutoffPos = this.deps.guard.position;
+    const handoffSilenceMs = this.unvoicedFromPos === null ? null : this.msFor(cutoffPos - this.unvoicedFromPos);
+    const closeStart = performance.now();
     if (this.current?.state === 'open') {
       this.streamBoundaryPos = this.current.fedToPos;
       this.endSlot(this.current);
@@ -586,6 +611,7 @@ export class InputTurn {
       })
     ]);
     if (timer) clearTimeout(timer);
+    const asrCloseMs = Math.round(performance.now() - closeStart);
     if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return; // 已被重新起声撤销
     if (timedOut) {
       this.fail('asr_timeout');
@@ -605,13 +631,21 @@ export class InputTurn {
     // 静音触发收终稿时（respectExplicitWait=true）同样必须在不可撤销边界重评实际终稿！
     if (!opts?.forced || opts?.respectExplicitWait) {
       const context = this.deps.hooks.getHandoffContext?.();
-      const postEval = this.deps.handoff.hasAsyncJudge
-        ? await this.deps.handoff.evaluateAsync({ text, definiteText: this.draft.definiteText, context }, 0)
-        : this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText, context }, 0);
+      const input = { text, definiteText: this.draft.definiteText, context };
+      const handoff = this.deps.handoff;
+      let verdict: EndpointVerdict | undefined;
+      if (handoff.audioWindowSamples) {
+        // Re-read the final transcript for explicit waits; the audio range already scored is unchanged.
+        verdict = opts?.acousticComplete ? 'complete' : 'uncertain';
+      } else if (handoff.hasAsyncJudge) {
+        verdict = await this.predictions.final(signal => this.predict(input, signal));
+      }
       if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return;
-      if (postEval.verdict === 'explicit_wait' || postEval.verdict === 'incomplete') {
+      const postEval = handoff.evaluate(input, 0, verdict);
+      if (postEval.verdict === 'explicit_wait' || postEval.verdict === 'incomplete' ||
+          (handoff.audioWindowSamples && postEval.action !== 'handoff') || (handoff.hasAsyncJudge && handoff.degraded && postEval.verdict === 'uncertain')) {
         this.state = 'open';
-        this.unvoicedFromPos = this.deps.guard.position;
+        this.unvoicedFromPos ??= this.deps.guard.position;
         this.deps.hooks.onState(postEval.state);
         return;
       }
@@ -627,7 +661,7 @@ export class InputTurn {
       ...(this.draft.degraded && this.draft.degradedReason ? { degradedReason: this.draft.degradedReason } : {}),
       pcm: this.collectPcm(),
       audioFromPos: this.audioFromPos,
-      endPos: cutoffPos
+      endPos: cutoffPos, handoffSilenceMs, asrCloseMs
     });
   }
 
@@ -641,6 +675,7 @@ export class InputTurn {
     if (this.state === 'done') return;
     this.state = 'done';
     this.finalizeGeneration += 1;
+    this.predictions.invalidate();
     this.abortStreams();
     this.deps.hooks.onState('failed', code);
     this.deps.hooks.onDone({ kind: 'failed', inputId: this.inputId, code, pcm: this.collectPcm(), audioFromPos: this.audioFromPos });
@@ -656,11 +691,30 @@ export class InputTurn {
   }
 
   private collectPcm(): Buffer[] {
-    const slice =
-      this.ownerAudioCutoffPos !== null && this.ownerAudioCutoffPos > this.audioFromPos
-        ? this.audio.sliceRange(this.audioFromPos, this.ownerAudioCutoffPos)
-        : this.audio.sliceFrom(this.audioFromPos);
-    return slice.audio.length > 0 ? [slice.audio] : [];
+    return this.acceptedAudio(this.audioFromPos, this.ownerAudioCutoffPos ?? this.currentAudioPosition);
+  }
+
+  private acceptedAudio(from: number, to: number): Buffer[] {
+    const buffers: Buffer[] = [];
+    const add = (start: number, end: number) => {
+      if (end <= start) return;
+      const bytes = this.audio.sliceRange(start, end).audio;
+      if (bytes.length) buffers.push(bytes);
+    };
+    for (const rejected of this.rejectedRanges) {
+      if (rejected.to <= from) continue;
+      if (rejected.from >= to) break;
+      add(from, rejected.from);
+      from = Math.max(from, rejected.to);
+    }
+    add(from, to);
+    return buffers;
+  }
+
+  private feedVerifiedTo(slot: StreamSlot, to: number): void {
+    if (to <= slot.fedToPos) return;
+    for (const pcm of this.acceptedAudio(slot.fedToPos, to)) slot.session.feed(pcm);
+    slot.fedToPos = to;
   }
 
   private samplesFor(ms: number): number {

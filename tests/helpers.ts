@@ -50,6 +50,8 @@ export const TEST_PROFILE = {
 export function testConfig(extra: Record<string, string> = {}): SirenConfig {
   return loadConfig({
     NODE_ENV: 'test',
+    HANDOFF_JUDGE: extra.HANDOFF_ENDPOINT_URL ? 'http' : 'rules',
+    FLOOR_MODE: 'pause',
     SIREN_LOG_LEVEL: 'error',
     DATABASE_PATH: ':memory:',
     ...extra

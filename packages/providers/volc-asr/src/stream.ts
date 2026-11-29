@@ -287,7 +287,7 @@ class VolcAsrSession implements AsrStream {
   private buildResult(finality: 'final' | 'degraded', degradedReason?: string): TranscriptResult {
     const tail = this.lastTail;
     const segments: AsrSegment[] = [...this.definite.map((segment) => ({ ...segment }))];
-    if (tail) segments.push({ key: 'tail', text: tail, definite: true });
+    if (tail) segments.push({ key: 'tail', text: tail, definite: finality === 'final' });
     return {
       text: (this.definite.map((segment) => segment.text).join('') + tail).trim(),
       language: this.options.language ?? 'zh-CN',
