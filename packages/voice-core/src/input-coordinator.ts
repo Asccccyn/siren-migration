@@ -12,11 +12,12 @@
  *   按交棒顺序依次进入 output.startResponse（A 先于 B，即便 A 的原声写入晚于 B 完成）；
  * - 核验中续说后挂断（R05）：续说撤销核验即清旧快照，终结留档一律按当前代次最新完整区间冻结。
  */
+import { randomUUID } from 'node:crypto';
 import type { InputState, RealtimeVoiceProvider, ServerWsMessage, VoiceProfile } from '@siren/contracts';
 import { errorFields, type LatencyTracker, type Logger } from '@siren/telemetry';
 import type { CaptureFrameRange, CaptureGuard } from './capture-guard.ts';
 import type { CallTurnLedger } from './call-turn-ledger.ts';
-import type { HandoffController } from './handoff-controller.ts';
+import { detectExplicitPause, type HandoffController } from './handoff-controller.ts';
 import { InputTurn, type InputOutcome, type InputTurnParams } from './input-turn.ts';
 import { detectOutputIntent } from './output-intent.ts';
 import type { ResponsePlan } from './output-plan.ts';
@@ -25,10 +26,12 @@ import type { SpeakerVerifier, SpeakerVerifyResult } from './oido-speaker-verifi
 
 const MEANINGFUL_TEXT_RE = /[\p{L}\p{N}]/u;
 const STRIP_PUNCT_RE = /[\p{P}\p{S}\s]+/gu;
-/** 纯附和/叹词/清嗓：对方播放期间不据此抢占发言权或提交独立打断轮（R02） */
-const BACKCHANNEL_ONLY_RE = /^(嗯+|啊+|哦+|喔+|呃+|额+|唉+|诶+|哎+|唔+|咳+|嘶+|噢+|um+|uh+|mm+|hm+)$/iu;
-/** 降音模式下明确要求暂停的短语：升级为真实 floor:pause */
-const EXPLICIT_PAUSE_RE = /(停一?下|暂停|先别说|先停|等一?下|等下|等等)/u;
+/** 纯附和/叹词/清嗓：对方播放期间不据此抢占发言权或提交独立打断轮（R02/C06） */
+const BACKCHANNEL_ONLY_RE = /^(嗯+|嗯哼|啊+|哦+|喔+|呃+|额+|唉+|诶+|哎+|唔+|咳+|嘶+|噢+|um+|uh+|mm+|hm+)$/iu;
+/** 播放期间无提问上下文时的纯应和短词（C06：对方陈述中随口说「好。」「对。」按附和处理，问句/安静时仍保留为正式短回答） */
+const PLAYBACK_ACK_ONLY_RE = /^(好|好的|好呀|好啊|行|对|对的|是的|没错|明白|知道了|了解|懂了|收到)$/u;
+/** 对方上一句在提问：此时「好。」「对。」是有意短回答，不是附和 */
+const ASSISTANT_QUESTION_RE = /[？?]\s*$|吗[。！？!?]?$|呢[。！？!?]?$|好不好|行不行|是不是|对不对|要不要|可以吗/;
 
 /** 触发早核验的最短已采音频（ms） */
 const EARLY_VERIFY_MIN_AUDIO_MS = 440;
@@ -36,6 +39,8 @@ const EARLY_VERIFY_MIN_AUDIO_MS = 440;
 const EARLY_VERIFY_STEP_MS = 400;
 /** 单回合早核验有界上限（避免长讲话无限请求 O） */
 const MAX_EARLY_VERIFY_ATTEMPTS = 4;
+/** C12：本人已确认后的新声音有界复核上限 */
+const MAX_PROVISIONAL_VERIFY_ATTEMPTS = 3;
 
 export function isBackchannelOnly(text: string): boolean {
   const cleaned = text.replace(STRIP_PUNCT_RE, '').trim();
@@ -43,8 +48,26 @@ export function isBackchannelOnly(text: string): boolean {
   return BACKCHANNEL_ONLY_RE.test(cleaned);
 }
 
-export function hasFloorIntent(text: string): boolean {
+/** C06：按起声时对话上下文判断是否为播放期附和（不依赖提交时是否已 drain 或是否启用声纹） */
+export function isPlaybackBackchannel(
+  text: string,
+  context: { startedDuringPlayback: boolean; lastAssistantText?: string }
+): boolean {
+  if (!context.startedDuringPlayback) return false;
+  if (isBackchannelOnly(text)) return true;
+  const cleaned = text.replace(STRIP_PUNCT_RE, '').trim();
+  if (!cleaned || !PLAYBACK_ACK_ONLY_RE.test(cleaned)) return false;
+  const assistantText = (context.lastAssistantText ?? '').trim();
+  if (assistantText && ASSISTANT_QUESTION_RE.test(assistantText)) return false;
+  return true;
+}
+
+export function hasFloorIntent(
+  text: string,
+  context?: { startedDuringPlayback: boolean; lastAssistantText?: string }
+): boolean {
   if (!MEANINGFUL_TEXT_RE.test(text)) return false;
+  if (context) return !isPlaybackBackchannel(text, context);
   return !isBackchannelOnly(text);
 }
 
@@ -70,6 +93,7 @@ export interface InputCoordinatorHost {
   track?(work: Promise<unknown>): void;
   output: {
     hasUnsettledAudio?: () => boolean;
+    lastAssistantText?: () => string;
     interruptedTarget(): ResponsePlan | null;
     discardResponse(responseId: string, reason: string): ResponsePlan | null;
     startResponse(params: {
@@ -78,6 +102,7 @@ export interface InputCoordinatorHost {
       audioRef?: string;
       audioDurationMs?: number;
       degradedAsr?: boolean;
+      degradedAsrReason?: string;
       metrics: LatencyTracker;
     }): ResponsePlan;
   };
@@ -99,14 +124,28 @@ export class InputCoordinator {
   private turn: InputTurn | null = null;
   private record: TurnRecord | null = null;
   private readonly knownInputIds = new Set<string>();
+  /** C11：记录上一句不可撤销提交边界，用于在回执交叉窗内接管新起声且防止重复提交 */
+  private lastCommitted: { inputId: string; endPos: number } | null = null;
+  /** C11：旧 input_id 或客户端补发 input_id 到当前权威回合 input_id 的别名映射 */
+  private readonly aliasedInputIds = new Map<string, string>();
   private lastState: InputState | null = null;
   private lastDraftRevision = -1;
   private floorState: 'none' | 'paused' | 'ducked' = 'none';
+  /** C06：冻结起声瞬间的播放状态与助手回复上下文，避免交棒前旧音频 drain 改变附和判定 */
+  private turnStartedDuringPlayback = false;
+  private turnLastAssistantText = '';
   private earlyVerifyState: 'none' | 'pending' | 'retry_wait' | 'owner' | 'bystander' | 'unknown' = 'none';
   private earlyVerifyAttempts = 0;
   private lastEarlyVerifyDurationMs = 0;
   private verifyAbort: AbortController | null = null;
   private verifyGeneration = 0;
+  /** C12：早窗已确认本人后，对新声音区间的有界独立核验状态 */
+  private provisionalVerifyState: 'none' | 'pending' | 'retry_wait' = 'none';
+  private provisionalVerifyStartPos: number | null = null;
+  private provisionalVerifyLastEndPos = 0;
+  private provisionalVerifyAttempts = 0;
+  private provisionalVerifyAbort: AbortController | null = null;
+  private provisionalVerifyGen = 0;
   private noEnrollmentNoticed = false;
   /** R04：按不可撤销交棒顺序严格串行派发到 E（同时允许原声归档并行执行） */
   private dispatchChain: Promise<void> = Promise.resolve();
@@ -125,12 +164,15 @@ export class InputCoordinator {
     return this.floorState !== 'none' && this.turn?.isActive === true;
   }
 
-  /** 起声：开一个新候选回合；回合未收口（含核验未决）时的再次 input_start 按"续说"处理 */
+  /** 起声：开一个新候选回合；回合未收口（含核验未决）时的再次 input_start 按"续说/接管合并"处理 */
   start(inputId: string, onsetPos: number): void {
     const open = this.turn;
     if (open?.isActive) {
       this.log.warn('input_start_while_open', { input_id: inputId, open_input_id: open.inputId });
-      open.onVoice(true, onsetPos, Date.now());
+      this.aliasedInputIds.set(inputId, open.inputId);
+      if (onsetPos > open.lastVoicedPos) {
+        open.onVoice(true, onsetPos, Date.now());
+      }
       this.host.sendJson({ t: 'input_opened', input_id: open.inputId });
       return;
     }
@@ -138,15 +180,29 @@ export class InputCoordinator {
       this.host.sendJson({ t: 'error', code: 'retired_input', message: 'input_id cannot be reused', input_id: inputId });
       return;
     }
+    // C11：若该起声位置已完全落在上一句不可撤销边界之内（例如服务端已先行接管并提交），不重复开回合
+    if (this.lastCommitted && onsetPos < this.lastCommitted.endPos && this.host.guard.position <= this.lastCommitted.endPos) {
+      this.knownInputIds.add(inputId);
+      this.host.sendJson({ t: 'input_state', input_id: inputId, state: 'cancelled', reason: 'already_committed' });
+      return;
+    }
+    const minFromPos = this.lastCommitted ? this.lastCommitted.endPos : 0;
+    const effectiveOnsetPos = Math.max(onsetPos, minFromPos);
+    this.openNewTurn(inputId, effectiveOnsetPos, minFromPos);
+  }
+
+  private openNewTurn(inputId: string, onsetPos: number, minFromPos: number): void {
     this.knownInputIds.add(inputId);
     this.resetPerTurnState();
+    this.turnStartedDuringPlayback = Boolean(this.host.output.hasUnsettledAudio?.());
+    this.turnLastAssistantText = this.host.output.lastAssistantText?.() ?? '';
     // 未开启声纹核验时保持“候选即撤销软结束/未执行机会”；开启声纹核验时等确认本人后再取消机会，
     // 防止旁人声音误撤销char即将开始的机会话轮（D16/D02）。
     if (!this.host.verifySpeaker) {
       this.host.onSpeechStarted();
     }
     const record = this.host.ledger.open(inputId);
-    const turn = new InputTurn({
+    const turn: InputTurn = new InputTurn({
       inputId,
       callId: this.host.callId,
       asr: this.host.voice,
@@ -162,7 +218,8 @@ export class InputCoordinator {
           this.lastDraftRevision = revision;
           record.draftText = text;
           this.host.sendJson({ t: 'draft', input_id: inputId, revision, text });
-          if (hasFloorIntent(text)) {
+          const ctx = { startedDuringPlayback: this.turnStartedDuringPlayback, lastAssistantText: this.turnLastAssistantText };
+          if (hasFloorIntent(text, ctx)) {
             if (!this.host.verifySpeaker) {
               this.grantFloor(turn, text);
             } else if (this.earlyVerifyState === 'owner') {
@@ -183,12 +240,33 @@ export class InputCoordinator {
           // D03 + R05：核验未决期间她又开口了——立即中止在途核验、递增代次并清空旧快照，
           // 确保后续挂断或最终提交一定按最新代次的完整区间重新冻结 PCM。
           this.abortInflightVerify();
+          this.abortProvisionalVerify();
           record.pcm = [];
           if (this.earlyVerifyState === 'unknown' || this.earlyVerifyState === 'retry_wait') {
             this.earlyVerifyState = 'none';
           }
           this.log.info('verify_revoked_by_continuation', { input_id: inputId });
         },
+        shouldDeferResumeVerification: (): boolean => {
+          return this.turn === turn && Boolean(this.host.verifySpeaker) && this.earlyVerifyState === 'owner';
+        },
+        onProvisionalResume: (startPos) => {
+          if (this.turn !== turn) return;
+          this.abortProvisionalVerify();
+          this.provisionalVerifyState = 'retry_wait';
+          this.provisionalVerifyStartPos = startPos;
+          this.provisionalVerifyLastEndPos = startPos;
+          this.provisionalVerifyAttempts = 0;
+        },
+        onProvisionalResumeEnded: (startPos, endPos) => {
+          if (this.turn !== turn || !this.host.verifySpeaker) return;
+          if (this.provisionalVerifyState === 'pending') return;
+          this.triggerProvisionalVerify(turn, startPos, endPos, true);
+        },
+        getHandoffContext: () => ({
+          startedDuringPlayback: this.turnStartedDuringPlayback,
+          lastAssistantText: this.turnLastAssistantText || undefined
+        }),
         onState: (state, reason) => {
           if (this.turn !== turn || this.host.isEnded()) return;
           if (state !== this.lastState) {
@@ -206,18 +284,44 @@ export class InputCoordinator {
     });
     this.turn = turn;
     this.record = record;
-    turn.start(onsetPos, Date.now());
+    turn.start(onsetPos, Date.now(), minFromPos);
     this.host.sendJson({ t: 'input_opened', input_id: inputId });
     this.log.info('input_started', { input_id: inputId, onset_pos: onsetPos, turn_index: record.index });
     this.host.onStateChanged();
   }
 
-  /** 客户端 VAD 的有声/无声转换（对当前回合及核验未决态均生效） */
+  /** 客户端 VAD 的有声/无声转换（对当前回合、别名接管与回执交叉窗内新起声均生效，C11） */
   onVoice(inputId: string | null, voiced: boolean, pos: number): void {
-    if (this.turn && inputId === this.turn.inputId) this.turn.onVoice(voiced, pos, Date.now());
+    const resolvedId = inputId ? (this.aliasedInputIds.get(inputId) ?? inputId) : null;
+    if (this.turn && resolvedId === this.turn.inputId) {
+      this.turn.onVoice(voiced, pos, Date.now());
+      return;
+    }
+    // C11：服务端刚提交前句（input_committed 仍在下行途中），手机仍持旧 input_id 报再次起声：
+    // 以权威提交边界为起点立即开新回合接管，避免 240ms 短句在交叉窗内整句消失。
+    if (
+      !this.turn &&
+      voiced &&
+      inputId &&
+      this.lastCommitted &&
+      inputId === this.lastCommitted.inputId &&
+      !this.host.isEnded()
+    ) {
+      const minFromPos = this.lastCommitted.endPos;
+      const effectiveOnsetPos = Math.max(pos, minFromPos);
+      const adoptedId = `in_srv_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      this.aliasedInputIds.set(inputId, adoptedId);
+      this.log.info('input_adopted_after_commit_race', {
+        prior_input_id: inputId,
+        adopted_input_id: adoptedId,
+        onset_pos: effectiveOnsetPos,
+        prior_end_pos: minFromPos
+      });
+      this.openNewTurn(adoptedId, effectiveOnsetPos, minFromPos);
+    }
   }
 
-  /** 新的上行帧交给当前回合，并在满足最短窗或新增有效音频步长时触发有界早声纹核验（R02） */
+  /** 新的上行帧交给当前回合，并在满足最短窗或新增有效音频步长时触发有界早/续说声纹核验（R02/C12） */
   onAudio(pcm: Buffer, range: CaptureFrameRange): void {
     const turn = this.turn;
     const record = this.record;
@@ -227,10 +331,20 @@ export class InputCoordinator {
       this.host.verifySpeaker &&
       this.turn === turn &&
       turn.isActive &&
-      !turn.isVerifying &&
-      this.canTriggerEarlyVerify(turn)
+      !turn.isVerifying
     ) {
-      this.triggerEarlyVerify(turn, record);
+      if (this.provisionalVerifyStartPos !== null && this.provisionalVerifyState === 'retry_wait') {
+        const startPos = this.provisionalVerifyStartPos;
+        const needMs = this.provisionalVerifyAttempts === 0
+          ? EARLY_VERIFY_MIN_AUDIO_MS
+          : Math.round(((this.provisionalVerifyLastEndPos - startPos) / this.host.voice.inputSampleRate) * 1000) + EARLY_VERIFY_STEP_MS;
+        const haveMs = ((range.toPos - startPos) / this.host.voice.inputSampleRate) * 1000;
+        if (haveMs >= needMs) {
+          this.triggerProvisionalVerify(turn, startPos, range.toPos, false);
+        }
+      } else if (this.canTriggerEarlyVerify(turn)) {
+        this.triggerEarlyVerify(turn, record);
+      }
     }
   }
 
@@ -244,6 +358,9 @@ export class InputCoordinator {
   /** 客户端更换采集实例（capture_id 切换）：中止未决核验、保留最新原声快照并隔离旧回合 */
   onCaptureRestarted(): void {
     this.abortInflightVerify();
+    this.abortProvisionalVerify();
+    this.lastCommitted = null;
+    this.aliasedInputIds.clear();
     this.snapshotAndArchiveActive('interrupted');
     this.turn?.destroy();
     this.clearActiveTurn();
@@ -253,6 +370,9 @@ export class InputCoordinator {
   /** 通话终结：中止未决核验、未提交回合按当前代次最新边界保留完整已采原声与草稿，之后静默作废 */
   endForShutdown(): void {
     this.abortInflightVerify();
+    this.abortProvisionalVerify();
+    this.lastCommitted = null;
+    this.aliasedInputIds.clear();
     this.snapshotAndArchiveActive('interrupted');
     this.turn?.destroy();
     this.clearActiveTurn();
@@ -273,18 +393,24 @@ export class InputCoordinator {
 
   private resetPerTurnState(): void {
     this.abortInflightVerify();
+    this.abortProvisionalVerify();
     this.lastState = null;
     this.lastDraftRevision = -1;
     this.floorState = 'none';
+    this.turnStartedDuringPlayback = false;
+    this.turnLastAssistantText = '';
     this.earlyVerifyState = 'none';
     this.earlyVerifyAttempts = 0;
     this.lastEarlyVerifyDurationMs = 0;
   }
 
   private clearActiveTurn(): void {
+    this.abortProvisionalVerify();
     this.turn = null;
     this.record = null;
     this.floorState = 'none';
+    this.turnStartedDuringPlayback = false;
+    this.turnLastAssistantText = '';
     this.earlyVerifyState = 'none';
     this.earlyVerifyAttempts = 0;
     this.lastEarlyVerifyDurationMs = 0;
@@ -294,6 +420,67 @@ export class InputCoordinator {
     this.verifyGeneration += 1;
     this.verifyAbort?.abort();
     this.verifyAbort = null;
+  }
+
+  private abortProvisionalVerify(): void {
+    this.provisionalVerifyGen += 1;
+    this.provisionalVerifyAbort?.abort();
+    this.provisionalVerifyAbort = null;
+    this.provisionalVerifyState = 'none';
+    this.provisionalVerifyStartPos = null;
+    this.provisionalVerifyLastEndPos = 0;
+    this.provisionalVerifyAttempts = 0;
+  }
+
+  /** C12：对早窗已确认本人后的新有声区间做独立有界核验，非本人时立刻回退本人静音边界 */
+  private triggerProvisionalVerify(turn: InputTurn, startPos: number, endPos: number, finalSlice: boolean): void {
+    if (!this.host.verifySpeaker || this.turn !== turn || !turn.isActive || this.host.isEnded()) return;
+    const pcm = turn.slicePcmRange(startPos, endPos);
+    if (pcm.length === 0) {
+      if (finalSlice) {
+        this.abortProvisionalVerify();
+        turn.rejectProvisionalResume();
+      }
+      return;
+    }
+    this.provisionalVerifyState = 'pending';
+    this.provisionalVerifyAttempts += 1;
+    this.provisionalVerifyLastEndPos = endPos;
+    const controller = new AbortController();
+    this.provisionalVerifyAbort = controller;
+    const gen = ++this.provisionalVerifyGen;
+
+    const work = (async () => {
+      const verdict = await this.host.verifySpeaker!(pcm, this.host.voice.inputSampleRate, controller.signal).catch(
+        (): SpeakerVerifyResult => ({ status: 'unknown', reason: 'verify_error' })
+      );
+      if (gen !== this.provisionalVerifyGen || this.turn !== turn || !turn.isActive || this.host.isEnded()) return;
+      if (this.provisionalVerifyAbort === controller) this.provisionalVerifyAbort = null;
+      if (verdict.status === 'cancelled') return;
+      if (verdict.status === 'owner') {
+        this.abortProvisionalVerify();
+        turn.acceptProvisionalResume();
+        return;
+      }
+      if (verdict.status === 'bystander') {
+        this.abortProvisionalVerify();
+        turn.rejectProvisionalResume();
+        this.host.onBystanderDetected?.();
+        this.log.info('bystander_background_rejected_in_owner_turn', { input_id: turn.inputId, score: verdict.score ?? null });
+        return;
+      }
+      const info = turn.provisionalResumeInfo;
+      const stillActive = info !== null && info.endedPos === null;
+      if (!finalSlice && stillActive && isRetryableShortReason(verdict.reason) && this.provisionalVerifyAttempts < MAX_PROVISIONAL_VERIFY_ATTEMPTS) {
+        this.provisionalVerifyState = 'retry_wait';
+        return;
+      }
+      // 有界核验未确认本人（含短噪/不可识别持续声）：不让背景重置整段本人静音时钟
+      this.abortProvisionalVerify();
+      turn.rejectProvisionalResume();
+    })();
+    this.host.track?.(work);
+    void work;
   }
 
   /** R05：终结时一律按当前活动回合最新边界重新冻结 PCM，绝不被首次核验旧快照抢占 */
@@ -311,11 +498,11 @@ export class InputCoordinator {
     void this.host.ledger.archiveUserAudio(record);
   }
 
-  /** D02 + §五：正式授予本人发言权（pause 模式发 pause；duck 模式普通开口发 duck、明确停一下升级为 pause） */
+  /** D02 + §五 + C05：正式授予本人发言权（pause 模式发 pause；duck 模式普通开口发 duck、仅明确无否定/非转述/非时间副词停播指令升级为 pause） */
   private grantFloor(turn: InputTurn, text: string): void {
     if (this.turn !== turn || this.host.isEnded()) return;
     const mode = this.host.floorMode ?? 'pause';
-    const wantPause = mode === 'pause' || EXPLICIT_PAUSE_RE.test(text);
+    const wantPause = mode === 'pause' || detectExplicitPause(text);
     if (this.floorState === 'paused') return;
     if (!wantPause && this.floorState === 'ducked') return;
     const firstGrant = this.floorState === 'none';
@@ -365,7 +552,8 @@ export class InputCoordinator {
       }
       if (verdict.status === 'owner') {
         this.earlyVerifyState = 'owner';
-        if (hasFloorIntent(turn.currentText)) {
+        const ctx = { startedDuringPlayback: this.turnStartedDuringPlayback, lastAssistantText: this.turnLastAssistantText };
+        if (hasFloorIntent(turn.currentText, ctx)) {
           this.grantFloor(turn, turn.currentText);
         }
         return;
@@ -402,11 +590,14 @@ export class InputCoordinator {
   private async finish(turn: InputTurn, record: TurnRecord, outcome: InputOutcome): Promise<void> {
     const { ledger, output } = this.host;
     if (outcome.kind === 'committed') {
-      // R02：对方正在播放且未获发言权时，纯附和（如「嗯。」）不作为正式打断消息提交
-      if (!this.host.verifySpeaker && this.floorState === 'none' && isBackchannelOnly(outcome.text) && output.hasUnsettledAudio?.()) {
+      // R02 + C06：按起声瞬间冻结的播放与对话上下文判定纯附和（不受交棒前是否已 drain 或是否启用声纹影响）
+      const turnCtx = { startedDuringPlayback: this.turnStartedDuringPlayback, lastAssistantText: this.turnLastAssistantText };
+      if (isPlaybackBackchannel(outcome.text, turnCtx)) {
+        const prevFloor = this.floorState;
         if (!turn.completeCancelled()) return;
         this.clearActiveTurn();
         this.host.sendJson({ t: 'input_state', input_id: outcome.inputId, state: 'cancelled', reason: 'backchannel_ignored' });
+        this.releaseFloor(outcome.inputId, prevFloor, 'backchannel_ignored');
         ledger.write(record, 'asr_empty');
         this.log.info('backchannel_ignored_during_playback', { input_id: outcome.inputId });
         this.host.onStateChanged();
@@ -467,6 +658,11 @@ export class InputCoordinator {
       if (this.turn !== turn || !turn.completeCommit() || this.host.isEnded()) return;
       const hadFloor = this.floorState !== 'none';
       const prevFloor = this.floorState;
+      // C11：记录不可撤销提交边界，供下行 input_committed 抵达前的新起声接管与去重
+      this.lastCommitted = { inputId: outcome.inputId, endPos: outcome.endPos };
+      for (const [alias, targetId] of this.aliasedInputIds.entries()) {
+        if (targetId === outcome.inputId) this.aliasedInputIds.delete(alias);
+      }
       this.clearActiveTurn();
       if (!hadFloor && this.host.verifySpeaker) {
         this.host.onSpeechStarted();
@@ -513,6 +709,7 @@ export class InputCoordinator {
           audioRef: record.audioRef ?? undefined,
           audioDurationMs,
           degradedAsr: outcome.degraded,
+          ...(outcome.degraded && outcome.degradedReason ? { degradedAsrReason: outcome.degradedReason } : {}),
           metrics: record.metrics
         });
       })();

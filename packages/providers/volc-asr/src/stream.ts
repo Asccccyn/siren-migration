@@ -150,10 +150,10 @@ class VolcAsrSession implements AsrStream {
     }
     return new Promise<TranscriptResult>((resolve, reject) => {
       const timer = setTimeout(() => {
-        // 等终稿超时：采用最后稳定结果，但如实标记 degraded（不是完整听取）
+        // 等终稿超时：采用最后稳定结果，但如实标记 degraded + final_timeout
         this.pendingFinal = null;
         this.cleanup();
-        resolve(this.buildResult('degraded'));
+        resolve(this.buildResult('degraded', 'final_timeout'));
       }, FINAL_TIMEOUT_MS);
       this.pendingFinal = { resolve, reject, timer };
     });
@@ -236,21 +236,22 @@ class VolcAsrSession implements AsrStream {
       this.pendingFinal = null;
       clearTimeout(pending.timer);
       this.cleanup();
-      pending.resolve(this.buildResult('degraded'));
+      pending.resolve(this.buildResult('degraded', 'stream_closed_without_final'));
       return;
     }
     this.settlePending();
   }
 
-  /** 一次结果快照：已固定分句 + 未固定尾部 */
+  /** 一次结果快照：已固定分句 + 未固定尾部（纳入稳定性，同文本转为 definite 时不吞更新） */
   private emitSnapshot(): void {
     const definiteText = this.definite.map((segment) => segment.text).join('');
     const tail = this.lastTail;
     const snapshotText = definiteText + tail;
-    if (snapshotText === this.lastSnapshotText) return;
-    this.lastSnapshotText = snapshotText;
     const segments: AsrSegment[] = [...this.definite.map((segment) => ({ ...segment }))];
     if (tail) segments.push({ key: 'tail', text: tail, definite: false });
+    const snapshotKey = segments.map((segment) => `${segment.key}:${segment.definite ? '1' : '0'}:${segment.text}`).join('\u0000');
+    if (snapshotKey === this.lastSnapshotText) return;
+    this.lastSnapshotText = snapshotKey;
     this.handlers.onResult?.({ segments, text: snapshotText });
   }
 
@@ -283,7 +284,7 @@ class VolcAsrSession implements AsrStream {
     pending.reject(error);
   }
 
-  private buildResult(finality: 'final' | 'degraded'): TranscriptResult {
+  private buildResult(finality: 'final' | 'degraded', degradedReason?: string): TranscriptResult {
     const tail = this.lastTail;
     const segments: AsrSegment[] = [...this.definite.map((segment) => ({ ...segment }))];
     if (tail) segments.push({ key: 'tail', text: tail, definite: true });
@@ -292,6 +293,7 @@ class VolcAsrSession implements AsrStream {
       language: this.options.language ?? 'zh-CN',
       durationMs: 0,
       finality,
+      ...(finality === 'degraded' && degradedReason ? { degradedReason } : {}),
       segments
     };
   }

@@ -90,7 +90,8 @@ export class EnvironmentObserver {
     return this.deps.analyze !== null;
   }
 
-  /** D10/D12：绑定当前采集代次，确保同通电话按 (callId, captureId) 隔离 O 任务并统一观察版本号 */
+  /** D10/D12 + C13：绑定当前采集代次，确保同通电话按 (callId, captureId) 隔离 O 任务，
+   *  切换采集代次时结束旧代次暂存摘要，防止跨代次事件错挂到新代次编号上 */
   setCaptureId(captureId: string): void {
     if (!captureId || captureId === this.captureId) return;
     this.captureId = captureId;
@@ -99,6 +100,8 @@ export class EnvironmentObserver {
     this.inflightAbort = null;
     this.playbackIntervals = [];
     this.playbackFrom = null;
+    this.carried = [];
+    this.continuous = [];
     this.discardWindow('capture_restarted');
   }
 
@@ -187,6 +190,7 @@ export class EnvironmentObserver {
   private async submit(now: number, trigger: string): Promise<void> {
     if (this.closed || this.paused || this.inflight || !this.deps.analyze || this.windowStartedAt === null) return;
     const generation = this.generation;
+    const windowCaptureId = this.captureId;
     const from = new Date(this.windowStartedAt).toISOString();
     const startSample = this.window.startPosition ?? 0;
     const endSample = this.window.endPosition ?? 0;
@@ -209,7 +213,7 @@ export class EnvironmentObserver {
             meta: {
               callId: this.deps.callId,
               conversationId: this.deps.conversationId,
-              captureId: this.captureId,
+              captureId: windowCaptureId,
               windowIndex,
               from,
               to
@@ -218,7 +222,7 @@ export class EnvironmentObserver {
           controller.signal
         );
         if (generation !== this.generation || this.closed) return; // 迟到结果：不进入已结束的通话
-        this.publish(result, { from, to }, pcm.length >> 1, contamination);
+        this.publish(result, { from, to }, pcm.length >> 1, contamination, windowCaptureId);
       } catch (error) {
         if (generation !== this.generation || this.closed) return;
         // 分析失败：这段没有结论，如实记为覆盖缺口；不阻塞通话
@@ -234,9 +238,20 @@ export class EnvironmentObserver {
     await run;
   }
 
-  private publish(result: EnvironmentAnalysisResult, window: { from: string; to: string }, analyzedSamples: number, contamination: number): void {
+  private publish(
+    result: EnvironmentAnalysisResult,
+    window: { from: string; to: string },
+    analyzedSamples: number,
+    contamination: number,
+    windowCaptureId: string
+  ): void {
     const { from, to } = window;
     const fromMs = Date.parse(from);
+    const ttlMs = this.deps.params.ttlS * 1000;
+    const nowMs = Date.now();
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const contaminated = contamination > 0.2;
+    const contaminationRatio = Math.round(contamination * 1000) / 1000;
     const short: Array<EnvironmentSoundEvent & { key: string }> = [];
     const continuousNow: typeof this.continuous = [];
     for (const event of result.events) {
@@ -249,15 +264,31 @@ export class EnvironmentObserver {
       const key = `${event.cls}@${Math.round((fromMs + event.startMs) / 1000)}`;
       if (!short.some((item) => item.key === key)) {
         const endAt = event.endMs > event.startMs ? new Date(fromMs + event.endMs).toISOString() : undefined;
-        short.push({ key, class: event.cls, at, ...(endAt ? { end_at: endAt } : {}), duration: 'short', uncertainty: event.uncertainty });
+        // C13：每项短事件保存自身所属的 analysis_id、capture_id、播放污染标记与原始有效期
+        short.push({
+          key,
+          class: event.cls,
+          at,
+          ...(endAt ? { end_at: endAt } : {}),
+          duration: 'short',
+          uncertainty: event.uncertainty,
+          analysis_id: result.analysisId,
+          capture_id: windowCaptureId,
+          possibly_contaminated: contaminated,
+          contamination_ratio: contaminationRatio,
+          expires_at: expiresAt
+        });
       }
     }
-    // 合并窗口内尚未投递/尚未过期的短事件摘要：只保留最新窗口不会无声覆盖已检出的短促事件
-    const ttlMs = this.deps.params.ttlS * 1000;
-    const nowMs = Date.now();
-    const events = [...this.carried.filter((item) => nowMs - Date.parse(item.at) < ttlMs), ...short].filter(
-      (item, index, all) => all.findIndex((other) => other.key === item.key) === index
-    );
+    // 合并同代次内尚未过期的短事件摘要：不覆盖原事件的分析编号、污染标志与有效期
+    const events = [
+      ...this.carried.filter((item) => {
+        if (item.capture_id && item.capture_id !== windowCaptureId) return false;
+        const expMs = item.expires_at ? Date.parse(item.expires_at) : Date.parse(item.at) + ttlMs;
+        return Number.isFinite(expMs) && expMs > nowMs && nowMs - Date.parse(item.at) < ttlMs;
+      }),
+      ...short
+    ].filter((item, index, all) => all.findIndex((other) => other.key === item.key) === index);
     this.carried = events;
     this.continuous = continuousNow;
     const gaps = this.pendingGaps.filter((gap) => nowMs - Date.parse(gap.to) < ttlMs);
@@ -266,7 +297,7 @@ export class EnvironmentObserver {
       observation_id: `env_${result.analysisId}`,
       analysis_id: result.analysisId,
       version: this.windowIndex,
-      capture_id: this.captureId,
+      capture_id: windowCaptureId,
       source: {
         provider: 'oido',
         ...(result.method ? { method: result.method } : {}),
@@ -275,13 +306,23 @@ export class EnvironmentObserver {
       },
       window: { from, to },
       events: [
-        ...this.continuous.map((item) => ({ class: item.cls, at: to, duration: 'continuous' as const, uncertainty: item.uncertainty })),
+        ...this.continuous.map((item) => ({
+          class: item.cls,
+          at: to,
+          duration: 'continuous' as const,
+          uncertainty: item.uncertainty,
+          analysis_id: result.analysisId,
+          capture_id: windowCaptureId,
+          possibly_contaminated: contaminated,
+          contamination_ratio: contaminationRatio,
+          expires_at: expiresAt
+        })),
         ...events.map(({ key: _key, ...rest }) => rest)
       ],
       coverage: { analyzed_s: Math.round(analyzedSamples / this.deps.sampleRate), gaps },
-      possibly_contaminated: contamination > 0.2,
-      contamination_ratio: Math.round(contamination * 1000) / 1000,
-      expires_at: new Date(nowMs + ttlMs).toISOString()
+      possibly_contaminated: contaminated,
+      contamination_ratio: contaminationRatio,
+      expires_at: expiresAt
     };
     this.log.info('environment_observation', {
       analysis_id: result.analysisId,

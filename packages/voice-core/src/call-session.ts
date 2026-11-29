@@ -230,6 +230,7 @@ export class CallSession {
       track: (work) => this.downlink.own(work),
       output: {
         hasUnsettledAudio: () => this.output.hasUnsettledAudio,
+        lastAssistantText: () => this.output.lastAssistantText,
         interruptedTarget: () => this.output.interruptedTarget(),
         discardResponse: (responseId, reason) => this.output.discardResponse(responseId, reason),
         startResponse: (params) => this.output.startResponse(params)

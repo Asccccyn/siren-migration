@@ -136,14 +136,22 @@ export interface SirenConfig {
     vad: { confirmMs: number; shortBurstMs: number; unvoicedAfterMs: number };
     /** ASR：建连超时 / 等终稿上限 / 静音多久释放识别流 / 单条识别流软硬上限（ms） */
     asr: { connectTimeoutMs: number; finalWaitMs: number; idleRollMs: number; streamSoftMaxMs: number; streamHardMaxMs: number };
-    /** 交棒控制器：判定组件 none=仅计时（耐心退化）；完整/不确定的静音阈值；空草稿作废（ms） */
+    /** 交棒控制器：判定组件 none=仅计时；rules=耐心退化规则；http=语义端点服务（如 LiveKit v1.1-mini / OpenAI 兼容小模型） */
     handoff: {
-      judge: 'none' | 'rules';
+      judge: 'none' | 'rules' | 'http';
       completeSilenceMs: number;
       uncertainSilenceMs: number;
       emptyCancelMs: number;
       /** 语义判定不可用时的界面状态（如实显示退化） */
       degraded: boolean;
+      /** 语义端点服务配置（HANDOFF_JUDGE=http 且配置 URL 时启用，degraded=false） */
+      endpointUrl?: string;
+      endpointMode?: 'auto' | 'eou' | 'openai';
+      endpointModel?: string;
+      endpointToken?: string;
+      endpointTimeoutMs?: number;
+      eouCompleteThreshold?: number;
+      eouIncompleteThreshold?: number;
     };
     /** 文本分段：软目标/硬上限（字符）、待合成片段积压上限、全通话暂存字符总预算（R12） */
     segments: { softChars: number; maxChars: number; maxPending: number; maxStagedChars: number };
@@ -334,7 +342,13 @@ function resolveCoreSection(env: EnvSource) {
 
 /** 实时链路可调参数段（规范第 47 节第 14 条：全部配置化） */
 function resolveRealtimeTunables(env: EnvSource) {
-  const judge: 'none' | 'rules' = (env.HANDOFF_JUDGE ?? 'rules').trim() === 'none' ? 'none' : 'rules';
+  const endpointUrl = (env.HANDOFF_ENDPOINT_URL ?? '').trim();
+  const rawJudge = (env.HANDOFF_JUDGE ?? (endpointUrl ? 'http' : 'rules')).trim().toLowerCase();
+  const judge: 'none' | 'rules' | 'http' =
+    rawJudge === 'none' ? 'none' : rawJudge === 'http' && endpointUrl ? 'http' : 'rules';
+  const rawEndpointMode = (env.HANDOFF_ENDPOINT_MODE ?? 'auto').trim().toLowerCase();
+  const endpointMode: 'auto' | 'eou' | 'openai' =
+    rawEndpointMode === 'eou' || rawEndpointMode === 'openai' ? rawEndpointMode : 'auto';
   return {
     fillerEnabled: bool(env, 'FILLER_ENABLED', false),
     fillerDelayMs: Math.max(0, num(env, 'FILLER_DELAY_MS', 2000)),
@@ -366,13 +380,20 @@ function resolveRealtimeTunables(env: EnvSource) {
         streamHardMaxMs: num(env, 'ASR_STREAM_HARD_MAX_MS', 110000)
       },
       handoff: {
-        // rules=没有语义判定组件时的耐心退化规则（显式等待/未完成不强发，其余按保守静音阈值）；
-        // none=只按静音阈值计时。本构建没有接入语义判定组件，恒为退化模式，界面如实显示。
+        // http=配置语义端点服务（如 LiveKit v1.1-mini EOU / OpenAI 兼容小模型，degraded=false，异常自动回退规则）；
+        // rules=耐心退化规则；none=只按静音阈值计时。
         judge,
         completeSilenceMs: num(env, 'HANDOFF_COMPLETE_SILENCE_MS', 3000),
         uncertainSilenceMs: num(env, 'HANDOFF_UNCERTAIN_SILENCE_MS', 8000),
         emptyCancelMs: num(env, 'HANDOFF_EMPTY_CANCEL_MS', 2000),
-        degraded: true
+        degraded: judge !== 'http',
+        ...(endpointUrl ? { endpointUrl } : {}),
+        endpointMode,
+        ...(env.HANDOFF_ENDPOINT_MODEL?.trim() ? { endpointModel: env.HANDOFF_ENDPOINT_MODEL.trim() } : {}),
+        ...(env.HANDOFF_ENDPOINT_TOKEN?.trim() ? { endpointToken: env.HANDOFF_ENDPOINT_TOKEN.trim() } : {}),
+        endpointTimeoutMs: num(env, 'HANDOFF_ENDPOINT_TIMEOUT_MS', 400),
+        eouCompleteThreshold: num(env, 'HANDOFF_EOU_COMPLETE_THRESHOLD', 0.65),
+        eouIncompleteThreshold: num(env, 'HANDOFF_EOU_INCOMPLETE_THRESHOLD', 0.25)
       },
       segments: {
         softChars: num(env, 'SEGMENT_SOFT_CHARS', 40),

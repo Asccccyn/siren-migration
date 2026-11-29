@@ -34,6 +34,7 @@ const socket = new WebSocket(`${wsBase}/ws/call/${callId}?token=${token}`);
 socket.binaryType = 'nodebuffer';
 
 const SMOKE_INPUT_ID = 'in_smoke_1';
+const expectOutputState = (process.env.SIREN_SMOKE_EXPECT_OUTPUT_STATE ?? 'completed').trim() || 'completed';
 let binaryBytes = 0;
 let userBinaryBytes = 0;
 let currentPcmResponseId = null;
@@ -43,7 +44,10 @@ let userInputCommitted = false;
 let userTurnId = null;
 let userReplySeen = false;
 let userSegmentEnded = false;
+let userSegmentFailedCount = 0;
+let userSegmentIncompleteCount = 0;
 let userOutputEnded = false;
+let userOutputEndState = null;
 let openingOutputEnded = false;
 let hangupSent = false;
 let pos = 0;
@@ -105,6 +109,9 @@ socket.on('message', (data, isBinary) => {
   if (message.t === 'segment_end') {
     if (userTurnId && message.response_id === userTurnId) {
       userSegmentEnded = true;
+      if (message.completeness && message.completeness !== 'complete') {
+        userSegmentIncompleteCount += 1;
+      }
     }
     socket.send(JSON.stringify({ t: 'playback', state: 'playing', pos }));
     setTimeout(() => {
@@ -121,9 +128,15 @@ socket.on('message', (data, isBinary) => {
       socket.send(JSON.stringify({ t: 'playback', state: 'idle', pos }));
     }, 40);
   }
+  if (message.t === 'segment_failed') {
+    if (userTurnId && message.response_id === userTurnId) {
+      userSegmentFailedCount += 1;
+    }
+  }
   if (message.t === 'output_end') {
     if (userTurnId && message.response_id === userTurnId) {
       userOutputEnded = true;
+      userOutputEndState = message.state ?? null;
       hangupSent = true;
       socket.send(JSON.stringify({ t: 'hangup' }));
     } else {
@@ -163,7 +176,11 @@ const summary = {
   user_turn_id: userTurnId,
   user_reply_seen: userReplySeen,
   user_segment_ended: userSegmentEnded,
+  user_segment_failed_count: userSegmentFailedCount,
+  user_segment_incomplete_count: userSegmentIncompleteCount,
   user_output_ended: userOutputEnded,
+  user_output_end_state: userOutputEndState,
+  expected_output_end_state: expectOutputState,
   hangup_sent: hangupSent,
   pcm_bytes_down: binaryBytes,
   user_pcm_bytes_down: userBinaryBytes,
@@ -171,8 +188,22 @@ const summary = {
 };
 console.log('--- smoke v3 result ---');
 console.log(JSON.stringify(summary, null, 2));
-if (!userInputCommitted || !userTurnId || !userOutputEnded || !userSegmentEnded || userBinaryBytes <= 0 || !hangupSent) {
-  console.error('SMOKE FAIL: missing required user input commit / response playback / hangup facts');
+const segmentOk = expectOutputState === 'completed'
+  ? userSegmentFailedCount === 0 && userSegmentIncompleteCount === 0
+  : true;
+if (
+  !userInputCommitted ||
+  !userTurnId ||
+  !userOutputEnded ||
+  userOutputEndState !== expectOutputState ||
+  !segmentOk ||
+  !userSegmentEnded ||
+  userBinaryBytes <= 0 ||
+  !hangupSent
+) {
+  console.error(
+    `SMOKE FAIL: expected user output_end=${expectOutputState} with clean segments, got state=${String(userOutputEndState)}, failed_segments=${userSegmentFailedCount}, incomplete_segments=${userSegmentIncompleteCount}`
+  );
   process.exit(1);
 }
 process.exit(0);

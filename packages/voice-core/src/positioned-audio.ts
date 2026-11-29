@@ -60,32 +60,39 @@ export class PositionedAudio {
   /** 取 [fromPos, end) 的音频 */
   sliceFrom(fromPos: number): AudioSlice {
     if (this.endPos === null) return { ...EMPTY, actualFromPos: fromPos, toPos: fromPos };
+    return this.sliceRange(fromPos, this.endPos);
+  }
+
+  /** 取 [fromPos, toPos) 有界区间的音频（C12：仅核验新增声音区间或截取已确认本人边界） */
+  sliceRange(fromPos: number, toPos: number): AudioSlice {
+    if (this.endPos === null) return { ...EMPTY, actualFromPos: fromPos, toPos: fromPos };
     const requested = Math.max(0, Math.floor(fromPos));
+    const clampedEnd = Math.min(this.endPos, Math.max(requested, Math.floor(toPos)));
     const actualFromPos = Math.max(requested, this.ranges[0]![0]);
-    if (actualFromPos >= this.endPos) {
-      return { audio: Buffer.alloc(0), actualFromPos, missingSamples: actualFromPos - requested, toPos: this.endPos };
+    if (actualFromPos >= clampedEnd) {
+      return { audio: Buffer.alloc(0), actualFromPos, missingSamples: Math.max(0, actualFromPos - requested), toPos: clampedEnd };
     }
     const parts: Buffer[] = [];
     let missing = actualFromPos - requested;
     for (let i = 0; i < this.chunks.length; i++) {
       const [start, end] = this.ranges[i]!;
       const overlapFrom = Math.max(start, actualFromPos);
-      const overlapTo = Math.min(end, this.endPos);
+      const overlapTo = Math.min(end, clampedEnd);
       if (overlapTo <= overlapFrom) continue;
       const chunk = this.chunks[i]!;
       if (chunk.length === 0) {
         missing += overlapTo - overlapFrom; // 缺口标记
-      } else if (start < actualFromPos) {
-        parts.push(chunk.subarray((actualFromPos - start) * 2));
-      } else {
+      } else if (overlapFrom === start && overlapTo === end) {
         parts.push(chunk);
+      } else {
+        parts.push(chunk.subarray((overlapFrom - start) * 2, (overlapTo - start) * 2));
       }
     }
     return {
       audio: parts.length === 1 ? parts[0]! : Buffer.concat(parts),
       actualFromPos,
       missingSamples: missing,
-      toPos: this.endPos
+      toPos: clampedEnd
     };
   }
 

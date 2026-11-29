@@ -21,13 +21,16 @@ export { CaptureGuard } from './capture-guard.ts';
 export { TranscriptDraft } from './transcript-draft.ts';
 export { CallStateMachine, InvalidTransitionError, CALL_TRANSITIONS } from './call-state-machine.ts';
 export {
-  HandoffController, RulesEndpointJudge, TimingOnlyEndpointJudge,
-  detectExplicitWait, detectIncomplete
+  HandoffController, HttpSemanticEndpointJudge, RulesEndpointJudge, TimingOnlyEndpointJudge,
+  detectExplicitPause, detectExplicitWait, detectIncomplete
 } from './handoff-controller.ts';
-export type { EndpointJudge, EndpointJudgeInput, EndpointVerdict, HandoffAction, HandoffEvaluation, HandoffParams } from './handoff-controller.ts';
+export type {
+  EndpointJudge, EndpointJudgeContext, EndpointJudgeInput, EndpointVerdict,
+  HandoffAction, HandoffEvaluation, HandoffParams, HttpSemanticJudgeConfig
+} from './handoff-controller.ts';
 export { InputTurn } from './input-turn.ts';
 export type { InputOutcome, InputTurnHooks, InputTurnParams, InputCancelReason, InputFailCode } from './input-turn.ts';
-export { InputCoordinator, isBackchannelOnly, hasFloorIntent } from './input-coordinator.ts';
+export { InputCoordinator, isBackchannelOnly, isPlaybackBackchannel, hasFloorIntent } from './input-coordinator.ts';
 export { OutputEngine } from './output-engine.ts';
 export type { OutputEngineDeps, OutputEnginePort } from './output-engine.ts';
 export { CallOutputQueue, ResponsePlan, isTerminalPlayback, newAttemptId } from './output-plan.ts';

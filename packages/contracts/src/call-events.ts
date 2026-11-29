@@ -45,6 +45,16 @@ export interface EnvironmentSoundEvent {
   /** 持续（背景）还是短促 */
   duration: 'continuous' | 'short';
   uncertainty: 'low' | 'medium' | 'high';
+  /** C13：该事件原始所属的 O 分析编号（跨窗沿用时保留原始出处，不被新窗编号覆盖） */
+  analysis_id?: string;
+  /** C13：该事件原始所属的采集代次 */
+  capture_id?: string;
+  /** C13：该事件原始窗口是否可能受自身播放污染 */
+  possibly_contaminated?: boolean;
+  /** C13：该事件原始窗口自身播放重叠占比（0..1） */
+  contamination_ratio?: number;
+  /** C13：该事件自身的有效期 */
+  expires_at?: string;
 }
 
 export interface EnvironmentObservation {

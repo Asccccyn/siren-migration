@@ -124,7 +124,8 @@ export class CallTurnRecorder {
     if (!this.audio) return Promise.resolve(null);
     const chunks: Buffer[] = [];
     const spoken: string[] = [];
-    let complete = plan.textClosed && !plan.truncated;
+    // C08：暂存字符预算超限已舍弃后续待播文本时，归档音频必须标为 partial，不得冒充 complete
+    let complete = plan.textClosed && !plan.truncated && !plan.stagedOverflow;
     for (const segment of plan.segments) {
       if (segment.state === 'failed' || segment.state === 'cancelled' || (segment.completeness !== null && segment.completeness !== 'complete')) {
         complete = false;

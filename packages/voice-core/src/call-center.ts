@@ -17,7 +17,7 @@ import type { CallEventNotifier } from './call-events.ts';
 import type { SirenConfig } from './config.ts';
 import { EnvironmentObserver, type EnvironmentAnalyzer } from './environment-observer.ts';
 import type { SpeakerVerifier } from './oido-speaker-verifier.ts';
-import { HandoffController, RulesEndpointJudge, TimingOnlyEndpointJudge } from './handoff-controller.ts';
+import { HandoffController, HttpSemanticEndpointJudge, RulesEndpointJudge, TimingOnlyEndpointJudge } from './handoff-controller.ts';
 import type { FillerManager } from './filler-manager.ts';
 import { CascadeRealtimeProvider } from './realtime-provider.ts';
 import type { TtsScheduler } from './tts-scheduler.ts';
@@ -82,9 +82,21 @@ export function sanitizeHotwords(input: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-/** 按配置装配交棒控制器：没有语义判定组件时是耐心退化规则（界面如实显示退化状态） */
+/** 按配置装配交棒控制器：配置语义端点服务时 degraded=false，否则使用耐心退化规则 */
 export function buildHandoffController(realtime: SirenConfig['realtime']): HandoffController {
-  const judge = realtime.handoff.judge === 'none' ? new TimingOnlyEndpointJudge() : new RulesEndpointJudge();
+  const judge = realtime.handoff.judge === 'none'
+    ? new TimingOnlyEndpointJudge()
+    : realtime.handoff.judge === 'http' && realtime.handoff.endpointUrl
+      ? new HttpSemanticEndpointJudge({
+          url: realtime.handoff.endpointUrl,
+          mode: realtime.handoff.endpointMode,
+          model: realtime.handoff.endpointModel,
+          token: realtime.handoff.endpointToken,
+          timeoutMs: realtime.handoff.endpointTimeoutMs,
+          completeThreshold: realtime.handoff.eouCompleteThreshold,
+          incompleteThreshold: realtime.handoff.eouIncompleteThreshold
+        })
+      : new RulesEndpointJudge();
   return new HandoffController(judge, {
     completeSilenceMs: realtime.handoff.completeSilenceMs,
     uncertainSilenceMs: realtime.handoff.uncertainSilenceMs,

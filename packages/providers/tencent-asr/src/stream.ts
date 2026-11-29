@@ -49,7 +49,13 @@ export interface TencentAsrConfig {
 
 /** 200ms @16k PCM16 = 6400 字节（官方建议） */
 const PACKET_BYTES = 6400;
-/** end() 后等待 final=1 的上限；超时采用最后稳定结果并标记 degraded */
+/** 单包对应的音频时长（ms） */
+const PACKET_DURATION_MS = 200;
+/** 建连/握手后立即允许突发的音频时长上限（ms；官方限制 1 秒内最多 3 秒音频，这里保守取 1.6 秒） */
+const MAX_BURST_AUDIO_MS = 1600;
+/** 突发之后的发送倍率（相对实时音频时长；2x 远低于官方 3x 上限，避免触发 4000） */
+const MAX_SEND_RATE = 2;
+/** end() 后等待 final=1 的上限；超时采用最后可用结果并标记 degraded */
 const FINAL_TIMEOUT_MS = 5000;
 /** 补静音的累计上限（约 10 分钟），之后不再补：不让一条空闲连接无限续命 */
 const MAX_KEEP_ALIVES = 3000;
@@ -76,14 +82,59 @@ export class TencentStreamAsrProvider implements StreamAsrProvider {
       },
       voiceId
     );
-    const socket = await new Promise<WebSocket>((resolve, reject) => {
+    // C03：必须同时完成 WS 建连与腾讯应用层握手（收到首帧 code=0）才交出可用流，
+    // 确保应用握手确认前绝不向云端发送任何二进制 PCM 帧（建连+握手期间的音频由上层 prebuffer 完整保序缓存）。
+    const { socket, initialMessage } = await new Promise<{ socket: WebSocket; initialMessage: TencentMessage | null }>((resolve, reject) => {
       const ws = new WebSocket(url, { handshakeTimeout: this.config.connectTimeoutMs });
-      ws.once('open', () => resolve(ws));
-      ws.once('unexpected-response', (_request, response) => {
+      let settled = false;
+      const finishReject = (error: ProviderError) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(ackTimer);
+        ws.removeAllListeners();
         try { ws.terminate(); } catch { /* 已关闭 */ }
-        reject(new ProviderError('asr_failed', 'tencent-asr', `tencent asr handshake rejected (${response.statusCode})`));
-      });
-      ws.once('error', (error) => reject(new ProviderError('provider_unavailable', 'tencent-asr', 'tencent asr websocket connect failed', error)));
+        reject(error);
+      };
+      const ackTimer = setTimeout(() => {
+        finishReject(new ProviderError('provider_timeout', 'tencent-asr', `tencent asr application handshake timeout (${this.config.connectTimeoutMs}ms)`));
+      }, this.config.connectTimeoutMs);
+      ackTimer.unref?.();
+
+      const onMessage = (data: WebSocket.RawData, isBinary: boolean) => {
+        if (isBinary || settled) return;
+        let message: TencentMessage;
+        try {
+          message = JSON.parse(String(data)) as TencentMessage;
+        } catch {
+          finishReject(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr sent malformed handshake JSON'));
+          return;
+        }
+        if (typeof message.code === 'number' && message.code !== 0) {
+          finishReject(new ProviderError('asr_failed', 'tencent-asr', `tencent asr handshake error ${message.code}: ${String(message.message ?? '')}`));
+          return;
+        }
+        settled = true;
+        clearTimeout(ackTimer);
+        ws.off('message', onMessage);
+        ws.off('unexpected-response', onUnexpected);
+        ws.off('error', onError);
+        ws.off('close', onClose);
+        resolve({ socket: ws, initialMessage: message });
+      };
+      const onUnexpected = (_request: unknown, response: { statusCode?: number }) => {
+        finishReject(new ProviderError('asr_failed', 'tencent-asr', `tencent asr handshake rejected (${response.statusCode})`));
+      };
+      const onError = (error: unknown) => {
+        finishReject(new ProviderError('provider_unavailable', 'tencent-asr', 'tencent asr websocket connect failed', error));
+      };
+      const onClose = (code: number, reason: Buffer) => {
+        finishReject(new ProviderError('asr_failed', 'tencent-asr', `tencent asr closed before handshake ack (${code}) ${String(reason)}`));
+      };
+
+      ws.on('message', onMessage);
+      ws.once('unexpected-response', onUnexpected);
+      ws.once('error', onError);
+      ws.once('close', onClose);
     });
     this.logger?.info('tencent_asr_session_opened', {
       voice_id: voiceId,
@@ -91,27 +142,36 @@ export class TencentStreamAsrProvider implements StreamAsrProvider {
       has_hotwords: Boolean(options.hotwords && options.hotwords.length > 0),
       has_hotword_id: Boolean(this.config.hotwordId)
     });
-    return new TencentAsrSession(socket, this.config, voiceId, options, handlers, this.logger);
+    return new TencentAsrSession(socket, this.config, voiceId, options, handlers, initialMessage, this.logger);
   }
 }
 
-/** 本 provider 只实现实时流；录音文件识别不在候选范围内（由装配处显式处理，不静默换 provider） */
+/** 本 provider 只实现实时流；录音文件识别由 TencentBatchAsrProvider 独立提供 */
 export const tencentBatchUnavailable: Pick<AsrProvider, 'transcribe'> = {
   transcribe: () => Promise.reject(new ProviderError('asr_failed', 'tencent-asr', 'tencent batch transcription is not configured: set ASR_BATCH_PROVIDER explicitly'))
 };
 
 class TencentAsrSession implements AsrStream {
   private ended = false;
+  private endRequested = false;
+  private endSent = false;
+  private sawFinal = false;
   private aborted = false;
-  private ready = false;
+  private endPromise: Promise<TranscriptResult> | null = null;
   private pendingFinal: { resolve: (result: TranscriptResult) => void; reject: (error: unknown) => void; timer: NodeJS.Timeout } | null = null;
-  /** 按分句序号保存的分句（index → 文本），index 是 provider 的分句身份 */
+  /** 按分句序号保存的分句（index → 文本与稳定性），index 是 provider 的分句身份 */
   private readonly slices = new Map<number, { text: string; definite: boolean; startMs?: number; endMs?: number }>();
   private feedBuffer: Buffer[] = [];
   private feedBytes = 0;
+  private consumed = 0;
+  /** 按音频时间限速发送的待发数据包队列（每包 ≤ 6400 字节） */
+  private readonly sendQueue: Buffer[] = [];
+  private paceAnchorMs = Date.now();
+  private pacedAudioMs = 0;
+  private paceTimer: NodeJS.Timeout | null = null;
   private keepAlives = 0;
   private keepAliveTimer: NodeJS.Timeout | null = null;
-  private lastSnapshot = '';
+  private lastSnapshotKey = '';
 
   constructor(
     private readonly socket: WebSocket,
@@ -119,6 +179,7 @@ class TencentAsrSession implements AsrStream {
     private readonly voiceId: string,
     private readonly options: StreamAsrOptions,
     private readonly handlers: AsrStreamHandlers,
+    initialMessage: TencentMessage | null,
     private readonly logger?: Logger
   ) {
     socket.on('message', (data, isBinary) => {
@@ -134,19 +195,35 @@ class TencentAsrSession implements AsrStream {
     });
     socket.once('error', (error) => this.fail(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr websocket error', error)));
     socket.once('close', (code, reason) => {
-      if (!this.aborted && !this.ended) this.fail(new ProviderError('asr_failed', 'tencent-asr', `tencent asr closed (${code}) ${String(reason)}`));
-      else if (this.pendingFinal) this.settle();
+      this.clearPaceTimer();
+      if (this.aborted) return;
+      if (!this.endRequested && !this.sawFinal) {
+        this.fail(new ProviderError('asr_failed', 'tencent-asr', `tencent asr closed (${code}) ${String(reason)}`));
+        return;
+      }
+      if (this.pendingFinal) {
+        if (this.sawFinal) {
+          this.settle('final');
+        } else if (this.hasAnyText()) {
+          // C03：收到 end 后未发 final=1 即关闭连接（如 1011）绝不能冒充完整 final，
+          // 按有证据的 degraded 收口并透传原因给上层与 E。
+          this.settle('degraded', 'stream_closed_without_final');
+        } else {
+          this.fail(new ProviderError('asr_failed', 'tencent-asr', `tencent asr closed without final (${code}) ${String(reason)}`));
+        }
+      }
     });
     this.armKeepAlive();
+    if (initialMessage && (initialMessage.result || initialMessage.final === 1)) {
+      this.handleMessage(initialMessage);
+    }
   }
 
   feed(pcm: Buffer): void {
-    if (this.ended || this.aborted || pcm.length === 0) return;
+    if (this.endRequested || this.ended || this.aborted || pcm.length === 0) return;
     this.armKeepAlive();
     this.feedBuffer.push(pcm);
     this.feedBytes += pcm.length;
-    // 200ms 一包。建连期间积压的音频会以连续的 200ms 包补发：积压量不超过建连超时对应的
-    // 音频时长（<3 秒），在官方"1 秒内最多 3 秒音频"的范围内，不会触发 4000
     while (this.feedBytes >= PACKET_BYTES) {
       const packet = Buffer.alloc(PACKET_BYTES);
       let offset = 0;
@@ -162,40 +239,49 @@ class TencentAsrSession implements AsrStream {
         }
       }
       this.feedBytes -= PACKET_BYTES;
-      this.sendAudio(packet);
+      this.enqueuePacket(packet);
     }
+    this.pumpSendQueue();
   }
 
-  private consumed = 0;
-
   end(): Promise<TranscriptResult> {
-    if (this.ended) return Promise.resolve(this.buildResult('final'));
+    if (this.endPromise) return this.endPromise;
+    if (this.sawFinal) {
+      this.ended = true;
+      this.endRequested = true;
+      const result = this.buildResult('final');
+      this.endPromise = Promise.resolve(result);
+      return this.endPromise;
+    }
     if (this.aborted || this.socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr socket is not open'));
     }
-    this.ended = true;
+    this.endRequested = true;
     this.disarmKeepAlive();
-    try {
-      this.flushRemainder();
-      this.socket.send(JSON.stringify({ type: 'end' }));
-    } catch (error) {
-      return Promise.reject(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr end signal failed', error));
-    }
-    return new Promise<TranscriptResult>((resolve, reject) => {
+    const rest = this.takeBuffered();
+    if (rest.length > 0) this.enqueuePacket(rest);
+
+    this.endPromise = new Promise<TranscriptResult>((resolve, reject) => {
       const timer = setTimeout(() => {
-        // 等终稿超时：采用最后稳定结果并如实标记 degraded
+        // 等终稿超时：采用最后可用结果并如实标记 degraded + final_timeout
         this.pendingFinal = null;
+        this.ended = true;
         this.cleanup();
-        resolve(this.buildResult('degraded'));
+        resolve(this.buildResult('degraded', 'final_timeout'));
       }, FINAL_TIMEOUT_MS);
+      timer.unref?.();
       this.pendingFinal = { resolve, reject, timer };
+      this.pumpSendQueue();
     });
+    return this.endPromise;
   }
 
   abort(): void {
     if (this.aborted) return;
     this.aborted = true;
     this.disarmKeepAlive();
+    this.clearPaceTimer();
+    this.sendQueue.length = 0;
     if (this.pendingFinal) {
       clearTimeout(this.pendingFinal.timer);
       this.pendingFinal.reject(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr session aborted'));
@@ -212,11 +298,6 @@ class TencentAsrSession implements AsrStream {
       this.fail(new ProviderError('asr_failed', 'tencent-asr', `tencent asr error ${message.code}: ${String(message.message ?? '')}`));
       return;
     }
-    if (!this.ready) {
-      this.ready = true;
-      // 握手成功回执不含 result；若回执在 listener 挂载前已到，带 result 的帧必须正常处理，不能吞掉首帧
-      if (!message.result && message.final !== 1) return;
-    }
     const result = message.result;
     if (result && typeof result.index === 'number' && typeof result.voice_text_str === 'string') {
       const definite = result.slice_type === 2;
@@ -229,17 +310,19 @@ class TencentAsrSession implements AsrStream {
       this.emitSnapshot();
     }
     if (message.final === 1) {
+      this.sawFinal = true;
       this.ended = true;
-      this.settle();
+      this.settle('final');
     }
   }
 
-  /** 一次结果快照：按 index 顺序的全部分句（已固定 + 仍在修订的） */
+  /** 一次结果快照：按 index 顺序的全部分句；去重纳入分句身份与稳定性，避免同字 slice_type 1→2 被吞（C03） */
   private emitSnapshot(): void {
     const segments = this.snapshotSegments();
     const text = segments.map((segment) => segment.text).join('');
-    if (text === this.lastSnapshot) return;
-    this.lastSnapshot = text;
+    const key = segments.map((segment) => `${segment.key}:${segment.definite ? '1' : '0'}:${segment.text}`).join('\u0000');
+    if (key === this.lastSnapshotKey) return;
+    this.lastSnapshotKey = key;
     this.handlers.onResult?.({ segments, text });
   }
 
@@ -256,6 +339,13 @@ class TencentAsrSession implements AsrStream {
     });
   }
 
+  private hasAnyText(): boolean {
+    for (const slice of this.slices.values()) {
+      if (slice.text.trim().length > 0) return true;
+    }
+    return false;
+  }
+
   private takeBuffered(): Buffer {
     if (this.feedBuffer.length === 0) return Buffer.alloc(0);
     const joined = this.consumed > 0 ? this.feedBuffer[0]!.subarray(this.consumed) : this.feedBuffer[0]!;
@@ -267,9 +357,57 @@ class TencentAsrSession implements AsrStream {
     return out;
   }
 
-  private flushRemainder(): void {
-    const rest = this.takeBuffered();
-    if (rest.length > 0) this.socket.send(rest, { binary: true });
+  private enqueuePacket(packet: Buffer): void {
+    if (packet.length === 0) return;
+    // 若长时间空闲后重新发送，重置限速基准，避免历史空闲把突发窗口无限拉大
+    const now = Date.now();
+    if (this.sendQueue.length === 0 && !this.paceTimer) {
+      const elapsed = now - this.paceAnchorMs;
+      if (elapsed * MAX_SEND_RATE > this.pacedAudioMs) {
+        this.paceAnchorMs = now;
+        this.pacedAudioMs = 0;
+      }
+    }
+    this.sendQueue.push(packet);
+  }
+
+  private pumpSendQueue(): void {
+    if (this.aborted || this.socket.readyState !== WebSocket.OPEN) return;
+    this.clearPaceTimer();
+    while (this.sendQueue.length > 0) {
+      const next = this.sendQueue[0]!;
+      const packetMs = Math.max(1, (next.length / PACKET_BYTES) * PACKET_DURATION_MS);
+      const now = Date.now();
+      const allowedAudioMs = MAX_BURST_AUDIO_MS + (now - this.paceAnchorMs) * MAX_SEND_RATE;
+      if (this.pacedAudioMs + packetMs > allowedAudioMs) {
+        const waitMs = Math.max(5, Math.ceil((this.pacedAudioMs + packetMs - allowedAudioMs) / MAX_SEND_RATE));
+        this.paceTimer = setTimeout(() => {
+          this.paceTimer = null;
+          this.pumpSendQueue();
+        }, waitMs);
+        this.paceTimer.unref?.();
+        return;
+      }
+      this.sendQueue.shift();
+      this.pacedAudioMs += packetMs;
+      this.sendAudio(next);
+      if (this.aborted || this.socket.readyState !== WebSocket.OPEN) return;
+    }
+    if (this.endRequested && !this.endSent && this.socket.readyState === WebSocket.OPEN) {
+      this.endSent = true;
+      try {
+        this.socket.send(JSON.stringify({ type: 'end' }));
+      } catch (error) {
+        this.fail(new ProviderError('asr_failed', 'tencent-asr', 'tencent asr end signal failed', error));
+      }
+    }
+  }
+
+  private clearPaceTimer(): void {
+    if (this.paceTimer) {
+      clearTimeout(this.paceTimer);
+      this.paceTimer = null;
+    }
   }
 
   private sendAudio(packet: Buffer): void {
@@ -287,9 +425,10 @@ class TencentAsrSession implements AsrStream {
     const interval = this.config.keepAliveIntervalMs ?? 4000;
     this.keepAliveTimer = setTimeout(() => {
       this.keepAliveTimer = null;
-      if (this.ended || this.aborted || this.keepAlives >= MAX_KEEP_ALIVES) return;
+      if (this.endRequested || this.ended || this.aborted || this.keepAlives >= MAX_KEEP_ALIVES) return;
       this.keepAlives += 1;
-      this.sendAudio(Buffer.alloc(PACKET_BYTES));
+      this.enqueuePacket(Buffer.alloc(PACKET_BYTES));
+      this.pumpSendQueue();
       this.armKeepAlive();
     }, interval);
     this.keepAliveTimer.unref?.();
@@ -302,18 +441,20 @@ class TencentAsrSession implements AsrStream {
     }
   }
 
-  private settle(): void {
+  private settle(finality: 'final' | 'degraded', degradedReason?: string): void {
     if (!this.pendingFinal) return;
     clearTimeout(this.pendingFinal.timer);
     const pending = this.pendingFinal;
     this.pendingFinal = null;
+    this.ended = true;
     this.cleanup();
-    pending.resolve(this.buildResult('final'));
+    pending.resolve(this.buildResult(finality, degradedReason));
   }
 
   private fail(error: unknown): void {
     if (this.aborted) return;
     this.disarmKeepAlive();
+    this.clearPaceTimer();
     this.handlers.onError?.(error);
     if (this.pendingFinal) {
       clearTimeout(this.pendingFinal.timer);
@@ -323,19 +464,21 @@ class TencentAsrSession implements AsrStream {
     this.cleanup();
   }
 
-  private buildResult(finality: 'final' | 'degraded'): TranscriptResult {
+  private buildResult(finality: 'final' | 'degraded', degradedReason?: string): TranscriptResult {
     const segments = this.snapshotSegments().map((segment) => ({ ...segment, definite: true }));
     return {
       text: segments.map((segment) => segment.text).join('').trim(),
       language: this.options.language ?? 'zh-CN',
       durationMs: 0,
       finality,
+      ...(finality === 'degraded' && degradedReason ? { degradedReason } : {}),
       segments
     };
   }
 
   private cleanup(): void {
     this.disarmKeepAlive();
+    this.clearPaceTimer();
     try {
       if (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING) {
         this.socket.close(1000, 'siren-done');

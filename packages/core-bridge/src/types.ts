@@ -46,8 +46,10 @@ export interface CoreTurnInput {
   audioRef?: string;
   /** 本轮用户原声真实时长（ms）；供宿主如实写入 voice_transcripts.duration_ms */
   audioDurationMs?: number;
-  /** 本轮 ASR 终稿是否经超时降级（如实透传，不掩盖可能缺尾） */
+  /** 本轮 ASR 终稿是否经降级（未获完整终稿，如超时或提前断开；如实透传，不掩盖可能缺尾） */
   degradedAsr?: boolean;
+  /** 本轮 ASR 降级原因（如 final_timeout / stream_closed_without_final） */
+  degradedAsrReason?: string;
   /** 本通话此前回复的"已生成 vs 已播"事实（随下一次用户话轮上报） */
   playbackReport?: CorePlaybackReport[];
   /** 程序触发的通话话轮（开场机会 / 主动发言机会） */

@@ -107,10 +107,11 @@ export class CallTurnLedger {
     record.segments = plan.playbackFacts();
     record.playback = playbackEvidence(plan, this.deps.outputSampleRate);
     const failedSegment = plan.segments.some((segment) => segment.state === 'failed');
-    // 通话终结（挂断/故障）打断的回复如实记 interrupted；其余按回复自身的收口结果
+    const partialAudio = failedSegment || plan.stagedOverflow || plan.termination === 'partial_failed';
+    // 通话终结（挂断/故障）打断的回复如实记 interrupted；预算溢出或片段失败均不得落为 completed（C08）
     const outcome: TurnOutcome = plan.termination === 'cancelled'
       ? 'interrupted'
-      : plan.truncated ? 'core_failed' : failedSegment ? 'tts_failed' : 'completed';
+      : plan.truncated ? 'core_failed' : partialAudio ? 'tts_failed' : 'completed';
     this.write(record, outcome);
   }
 

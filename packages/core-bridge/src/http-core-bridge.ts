@@ -58,6 +58,7 @@ export class HttpCoreBridge implements CoreBridge {
           ...(input.audioRef ? { audio_ref: input.audioRef } : {}),
           ...(typeof input.audioDurationMs === 'number' && Number.isFinite(input.audioDurationMs) ? { audio_duration_ms: Math.round(input.audioDurationMs) } : {}),
           ...(input.degradedAsr ? { degraded_asr: true } : {}),
+          ...(input.degradedAsr && input.degradedAsrReason ? { degraded_asr_reason: input.degradedAsrReason } : {}),
           ...(input.playbackReport?.length
             ? {
                 playback_report: input.playbackReport.map((report) => ({

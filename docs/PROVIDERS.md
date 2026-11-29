@@ -33,12 +33,12 @@ interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; s
 - **单推理槽调度**：`LOCAL_TTS_SLOTS=1`，所有合成入口统一经 `TtsScheduler` 串行排队，避免并发触发服务端 `409 busy`。
 - **实测基准（M6 24 GiB，与现役 Qwen4B / oído / Siren / estómago 共存）**：冷启动约 90s（建议作为常驻回环进程运行），RSS 稳定约 1.46 GiB，热态首包 TTFB 242–325 ms，长短句 RTF 0.874–0.902（< 1.0），中途取消释放耗时 313 ms。音色听感/审美需由用户试听拍板。
 
-## 腾讯云实时 ASR（packages/providers/tencent-asr）
+## 腾讯云 ASR（packages/providers/tencent-asr）
 
-- **定位**：候选流式 ASR Provider，与火山凭据完全隔离（`TENCENT_ASR_APP_ID` / `TENCENT_ASR_SECRET_ID` / `TENCENT_ASR_SECRET_KEY`）。选择 `ASR_PROVIDER=tencent` 时三项缺一即拒绝启动，不静默切回火山。
-- **协议**：实时语音识别 v2 WebSocket（默认 `wss://asr.cloud.tencent.com/asr/v2/{appId}`），参数按字典序拼接计算 HMAC-SHA1 并 URL 编码签名；支持 16kHz PCM16 按 6400 字节分包发送、按 `result.index` 替换分句草稿、`end` 发送终结帧并等待 `final=1`、连接级 `hotword_list`（权重自动裁剪至 `1–11`）及表级 `TENCENT_ASR_HOTWORD_ID`。
-- **语音条批量转写**：腾讯实时 ASR 不自动覆盖批量文件转写；需要时可通过 `ASR_BATCH_PROVIDER=volc` 显式保留火山批量转写。
-- **验证状态**：确定性签名、热词裁剪、分包替换与取消已通过本地协议测试；**尚未在真实腾讯云凭据下执行在线验收**。
+- **定位**：默认主用 ASR Provider（实时电话流 + 录音文件极速版语音条转写），与火山凭据完全隔离（`TENCENT_ASR_APP_ID` / `TENCENT_ASR_SECRET_ID` / `TENCENT_ASR_SECRET_KEY`）。选择 `ASR_PROVIDER=tencent` 时三项缺一即拒绝启动，不静默切回火山。火山 TTS 及其凭据保持独立不变。
+- **实时协议（v2 WebSocket）**：默认 `wss://asr.cloud.tencent.com/asr/v2/{appId}`。签名原文按原始键值字典序计算 HMAC-SHA1，传输 URL 单独做 URL 编码（与官方 SDK `format_sign_string`/`sign` 一致）；等待应用握手 `code=0` 回执后按音频时间节流补发 6400 字节分包，按 `result.index` 与 `slice_type`（含同文本 `1→2` 稳定性变化）上报快照，`end` 后仅在收到 `final=1` 时记完整结束，提前关闭或超时按 `degraded`/`failed` 透传原因；支持连接级 `hotword_list`（权重裁剪至 `1–11`）及表级 `TENCENT_ASR_HOTWORD_ID`。
+- **语音条批量转写（录音文件识别极速版 `asr/flash/v1`）**：默认 `TENCENT_ASR_BATCH_URL=https://asr.cloud.tencent.com/asr/flash/v1`，随 `ASR_PROVIDER=tencent` 自动启用（也可用 `ASR_BATCH_PROVIDER=tencent|volc` 显式覆盖）。
+- **验证状态**：官方 SDK 中文热词签名向量、握手回执前零 PCM、同文本稳定态切换、异常关闭降级/失败及批量文件识别已通过本地隔离协议测试；**生产切换与真实腾讯云在线验收须另行授权执行**。
 
 ## 火山 ASR（packages/providers/volc-asr）
 

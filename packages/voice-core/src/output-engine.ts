@@ -137,6 +137,17 @@ export class OutputEngine {
     return !this.queue.isEmpty;
   }
 
+  /** 最近一轮助手回复文本（供起声时附和/语义交棒上下文判断，不改变输出顺序） */
+  get lastAssistantText(): string {
+    const all = this.queue.all();
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i]!.text.trim()) return all[i]!.text.trim();
+    }
+    return this.lastSettledAssistantText;
+  }
+
+  private lastSettledAssistantText = '';
+
   /** 估算的客户端未播水位（ms）：客户端回执 + 回执之后新下发的音频 */
   get unplayedMs(): number {
     return this.synth.unplayedMs;
@@ -239,7 +250,7 @@ export class OutputEngine {
    * 为一次已提交的用户话轮（或程序触发的通话话轮）读取模型流并生成输出计划。
    * 模型流结束（或失败）即返回，不等待合成与播放。
    */
-  startResponse(params: { turnId: string; userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; trigger?: CoreCallTrigger; metrics: LatencyTracker }): ResponsePlan {
+  startResponse(params: { turnId: string; userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; degradedAsrReason?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): ResponsePlan {
     const plan = new ResponsePlan(params.turnId);
     this.queue.add(plan);
     this.metrics.set(params.turnId, params.metrics);
@@ -253,7 +264,7 @@ export class OutputEngine {
     return plan;
   }
 
-  private async readModelStream(plan: ResponsePlan, turnId: string, params: { userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; trigger?: CoreCallTrigger; metrics: LatencyTracker }): Promise<void> {
+  private async readModelStream(plan: ResponsePlan, turnId: string, params: { userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; degradedAsrReason?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): Promise<void> {
     const { realtime } = this.deps;
     const splitter = new SentenceSplitter({ softChars: realtime.segments.softChars, maxChars: realtime.segments.maxChars });
     const input: CoreTurnInput = {
@@ -265,6 +276,7 @@ export class OutputEngine {
       ...(params.audioRef ? { audioRef: params.audioRef } : {}),
       ...(typeof params.audioDurationMs === 'number' && Number.isFinite(params.audioDurationMs) ? { audioDurationMs: Math.round(params.audioDurationMs) } : {}),
       ...(params.degradedAsr ? { degradedAsr: true } : {}),
+      ...(params.degradedAsr && params.degradedAsrReason ? { degradedAsrReason: params.degradedAsrReason } : {}),
       playbackReport: params.trigger ? [] : this.changedPlaybackReports(),
       ...(params.trigger ? { trigger: params.trigger } : {})
     };
@@ -286,6 +298,7 @@ export class OutputEngine {
       if (rest) this.addContentSegment(plan, rest, params.metrics);
       // 模型文字结束不取消等待音：等待音要盖的是之后的首音延迟，由正文首音取消
       plan.close(received);
+      if (received.trim()) this.lastSettledAssistantText = received.trim();
       this.deps.port.onModelState('finalizing', turnId);
       this.deps.port.sendJson({ t: 'reply', response_id: turnId, text: received, emotion: this.style.emotion });
     } catch (error) {

@@ -19,8 +19,9 @@ export class TranscriptDraft {
   private readonly streams = new Map<number, StreamSegments>();
   private revisionCount = 0;
   private lastText = '';
-  /** 任一条识别流以退化结果（等终稿超时）收口：文字可用，但不是完整听取 */
+  /** 任一条识别流以退化结果（等终稿超时或异常断线）收口：文字可用，但不是完整听取 */
   degraded = false;
+  degradedReason: string | null = null;
 
   get revision(): number {
     return this.revisionCount;
@@ -66,7 +67,10 @@ export class TranscriptDraft {
     this.streams.set(streamIndex, { segments: definite.length > 0 ? definite : result.text ? [
       { key: 'final', text: result.text, definite: true }
     ] : [], sealed: true });
-    if (result.finality === 'degraded') this.degraded = true;
+    if (result.finality === 'degraded') {
+      this.degraded = true;
+      this.degradedReason = result.degradedReason ?? this.degradedReason ?? 'asr_degraded';
+    }
     this.bump();
   }
 

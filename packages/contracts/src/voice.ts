@@ -233,10 +233,12 @@ export interface TranscriptResult {
   language: string;
   durationMs: number;
   /**
-   * final=provider 明确给出的终稿；degraded=等待终稿超时后采用的最后稳定结果
+   * final=provider 明确给出的终稿；degraded=未获完整终稿（如超时或未收 final 即断开）后采用的最后可用结果
    * （不是完整听取，调用方不得当成功 final 使用）。缺省按 final 读（旧 provider）。
    */
   finality?: 'final' | 'degraded';
+  /** 降级原因（仅 finality='degraded' 时携带，供宿主向模型如实说明，不臆测超时） */
+  degradedReason?: 'final_timeout' | 'stream_closed_without_final' | string;
   segments: AsrSegment[];
 }
 

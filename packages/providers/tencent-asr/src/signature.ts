@@ -46,28 +46,36 @@ export function buildHotwordList(hotwords: string[] | undefined, weight = 5): st
   return parts.length > 0 ? parts.join(',') : undefined;
 }
 
-export function buildSignedUrl(params: TencentSignParams, voiceId: string, nowS: number = Math.floor(Date.now() / 1000)): string {
-  const query = new URLSearchParams();
-  query.set('secretid', params.secretId);
-  query.set('timestamp', String(nowS));
-  query.set('expired', String(nowS + Math.max(1, Math.min(params.ttlS, 90 * 24 * 3600 - 1))));
-  query.set('nonce', String(randomInt(1, 2_000_000_000)));
-  query.set('engine_model_type', params.engineModelType);
-  query.set('voice_id', voiceId);
-  query.set('voice_format', '1'); // pcm
-  query.set('needvad', '1'); // 长音频自动断句
-  query.set('filter_modal', '0'); // 保留语气词（交棒判断需要"嗯、让我想想"这类内容）
+export function buildSignedUrl(
+  params: TencentSignParams,
+  voiceId: string,
+  nowS: number = Math.floor(Date.now() / 1000),
+  nonce: number = randomInt(1, 2_000_000_000)
+): string {
+  const entries: Array<[string, string]> = [
+    ['secretid', params.secretId],
+    ['timestamp', String(nowS)],
+    ['expired', String(nowS + Math.max(1, Math.min(params.ttlS, 90 * 24 * 3600 - 1)))],
+    ['nonce', String(nonce)],
+    ['engine_model_type', params.engineModelType],
+    ['voice_id', voiceId],
+    ['voice_format', '1'], // pcm
+    ['needvad', '1'], // 长音频自动断句
+    ['filter_modal', '0'] // 保留语气词（交棒判断需要"嗯、让我想想"这类内容）
+  ];
   const hotwordList = buildHotwordList(params.hotwords, params.hotwordWeight);
-  if (hotwordList) query.set('hotword_list', hotwordList);
-  else if (params.hotwordId) query.set('hotword_id', params.hotwordId);
-  // 字典序排序后的参数串参与签名
-  const sorted = [...query.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const joined = sorted.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+  if (hotwordList) entries.push(['hotword_list', hotwordList]);
+  else if (params.hotwordId) entries.push(['hotword_id', params.hotwordId]);
+  // C02：与腾讯官方 SDK（format_sign_string/sign）一致——签名原文用未 URL 编码的原始键值按字典序拼接，
+  // 传输 URL 的查询串单独做 encodeURIComponent（否则含中文姓名热词时签名与服务端校验不一致）。
+  const sorted = entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const rawJoined = sorted.map(([key, value]) => `${key}=${value}`).join('&');
+  const encodedJoined = sorted.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
   const scheme = params.endpoint.startsWith('ws://') ? 'ws' : 'wss';
   const endpoint = params.endpoint.replace(/^wss?:\/\//, '');
-  const signText = `${endpoint}/${params.appId}?${joined}`;
+  const signText = `${endpoint}/${params.appId}?${rawJoined}`;
   const signature = createHmac('sha1', params.secretKey).update(signText).digest('base64');
-  return `${scheme}://${signText}&signature=${encodeURIComponent(signature)}`;
+  return `${scheme}://${endpoint}/${encodeURIComponent(params.appId)}?${encodedJoined}&signature=${encodeURIComponent(signature)}`;
 }
 
 export function newVoiceId(): string {
@@ -109,15 +117,17 @@ export function buildFlashSignedRequest(
   query.set('word_info', String(params.wordInfo ?? 0));
 
   const sorted = [...query.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const joined = sorted.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+  const rawJoined = sorted.map(([key, value]) => `${key}=${value}`).join('&');
+  const encodedJoined = sorted.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
   const trimmed = params.endpointUrl.replace(/\/$/, '');
   const scheme = trimmed.startsWith('http://') ? 'http' : 'https';
   const endpointNoScheme = trimmed.replace(/^https?:\/\//, '');
-  const pathWithApp = `${endpointNoScheme}/${encodeURIComponent(params.appId)}`;
-  const signText = `POST${pathWithApp}?${joined}`;
+  const rawPathWithApp = `${endpointNoScheme}/${params.appId}`;
+  const encodedPathWithApp = `${endpointNoScheme}/${encodeURIComponent(params.appId)}`;
+  const signText = `POST${rawPathWithApp}?${rawJoined}`;
   const authorization = createHmac('sha1', params.secretKey).update(signText).digest('base64');
   return {
-    url: `${scheme}://${pathWithApp}?${joined}`,
+    url: `${scheme}://${encodedPathWithApp}?${encodedJoined}`,
     authorization,
     engineType: params.engineType
   };

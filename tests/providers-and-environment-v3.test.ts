@@ -75,16 +75,15 @@ describe('TencentStreamAsrProvider 确定性签名与协议流', () => {
     expect(parsed.searchParams.get('timestamp')).toBe('1700000000');
     expect(parsed.searchParams.get('expired')).toBe('1700003600');
 
-    // 重新独立验签：去掉 signature 后按字典序拼接原文
-    const rawQuery = url.split('?')[1]!;
-    const idx = rawQuery.lastIndexOf('&signature=');
-    expect(idx).toBeGreaterThan(0);
-    const unsigned = rawQuery.slice(0, idx);
-    const sigEncoded = rawQuery.slice(idx + '&signature='.length);
+    // C02：按腾讯官方 SDK（format_sign_string/sign）独立验签——签名原文使用未 URL 编码的字典序参数，URL 查询串单独编码
+    const parsedEntries = [...parsed.searchParams.entries()]
+      .filter(([k]) => k !== 'signature')
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const rawSignQuery = parsedEntries.map(([k, v]) => `${k}=${v}`).join('&');
     const expectedSig = createHmac('sha1', 'SECRETKEYtest456')
-      .update(`asr.cloud.tencent.com/asr/v2/1250000001?${unsigned}`)
+      .update(`asr.cloud.tencent.com/asr/v2/1250000001?${rawSignQuery}`)
       .digest('base64');
-    expect(decodeURIComponent(sigEncoded)).toBe(expectedSig);
+    expect(parsed.searchParams.get('signature')).toBe(expectedSig);
   });
 
   it('流式协议：按 6400 字节分包、按 index 替换分句、end 发终结帧并等 final=1', async () => {
