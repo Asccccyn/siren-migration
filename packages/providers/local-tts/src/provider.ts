@@ -31,7 +31,7 @@ import {
   type VoiceEncodeRequest
 } from '@siren/contracts';
 import WebSocket from 'ws';
-import { buildInstruction } from './instruction.ts';
+import { breezeSpeechText, buildInstruction } from './instruction.ts';
 
 export interface LocalTtsConfig {
   /** HTTP 入口（health / voices），如 http://127.0.0.1:8793 */
@@ -103,7 +103,7 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     if (!profile.voiceId) {
       throw new ProviderError('provider_unavailable', 'local-tts', `voice profile ${profile.id} has no local voice id (rebuild it from the profile recipe)`);
     }
-    const text = (request.ttsScript ?? request.text).trim();
+    const text = breezeSpeechText((request.ttsScript ?? request.text).trim(), request.style.direction || profile.defaultDirection);
     if (!text) throw new ProviderError('tts_failed', 'local-tts', 'empty text');
     yield* this.runSession(
       {
@@ -122,7 +122,8 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     const parts: Buffer[] = [];
     let sampleRate = REALTIME_OUTPUT_SAMPLE_RATE;
     let completeness: TtsCompleteness = 'unconfirmed';
-    for await (const chunk of this.runSession({ instruction: `音色要求：${request.description}`, seed, text: request.sampleText }, signal)) {
+    const referenceText = breezeSpeechText(request.sampleText, request.description);
+    for await (const chunk of this.runSession({ instruction: `音色要求：${request.description}`, seed, text: referenceText }, signal)) {
       if (chunk.finish) completeness = chunk.finish.completeness;
       parts.push(chunk.audio);
       sampleRate = chunk.sampleRate;
@@ -130,7 +131,7 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     return {
       audio: Buffer.concat(parts),
       sampleRate,
-      sampleText: request.sampleText,
+      sampleText: referenceText,
       seed,
       description: request.description,
       modelRevision: this.config.modelRevision,

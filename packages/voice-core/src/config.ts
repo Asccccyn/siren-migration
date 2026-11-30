@@ -263,8 +263,8 @@ function resolveProviderSections(env: EnvSource) {
     providers: {
       asr: env.ASR_PROVIDER?.trim() || 'tencent',
       asrBatch: env.ASR_BATCH_PROVIDER?.trim() || null,
-      asyncTts: env.ASYNC_TTS_PROVIDER ?? 'volc',
-      realtimeTts: env.REALTIME_TTS_PROVIDER ?? 'volc'
+      asyncTts: env.ASYNC_TTS_PROVIDER?.trim() || 'local',
+      realtimeTts: env.REALTIME_TTS_PROVIDER?.trim() || 'local'
     },
     volc: {
       appId: env.VOLC_APP_ID ?? '',

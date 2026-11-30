@@ -26,6 +26,7 @@ import { PlaybackReceipts, type PlaybackReceiptMessage } from './playback-receip
 import { SegmentSynthesizer } from './segment-synthesizer.ts';
 import { SentenceSplitter } from './sentence-splitter.ts';
 import { normalizeTtsScript } from './tts-script.ts';
+import { breezeSpeechText } from '@siren/provider-local-tts';
 
 export interface OutputEnginePort {
   sendJson(message: ServerWsMessage): void;
@@ -364,7 +365,8 @@ export class OutputEngine {
     const pieces = text.length > limit ? splitOverlongSegment(text, limit) : [text];
     for (const piece of pieces) {
       if (!this.active) return;
-      const script = normalizeTtsScript(piece);
+      const spoken = this.deps.profile.provider === 'local' ? breezeSpeechText(piece, this.style.direction || this.deps.profile.defaultDirection) : piece;
+      const script = normalizeTtsScript(spoken);
       if (script.ttsScript.length === 0) {
         this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: piece.length });
         continue;

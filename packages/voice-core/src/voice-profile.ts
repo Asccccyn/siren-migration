@@ -13,6 +13,9 @@ import {
   type VoiceRecipe
 } from '@siren/contracts';
 
+const DEFAULT_PROFILE_FILE = '.default-profile';
+const PROFILE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
 export const PROVIDER_KINDS: readonly ProviderKind[] = ['volc', 'elevenlabs', 'local', 'mock'];
 
 /** provider 名称里允许带括号注释（如 "volc(seed-2.0-bidi)"），兼容性只看括号前的主体 */
@@ -47,6 +50,7 @@ export class VoiceProfileRegistry {
   private dir: string | null = null;
 
   private pendingSave: Promise<void> = Promise.resolve();
+  private selectedDefault: string | undefined;
 
   constructor(fallbackVoiceIds: Partial<Record<ProviderKind, string>> = {}, private readonly configuredDefault?: string) {
     this.fallbackVoiceIds = fallbackVoiceIds;
@@ -64,6 +68,11 @@ export class VoiceProfileRegistry {
       entries = await readdir(dir);
     } catch {
       return { loaded: 0, warnings: [`voices dir not readable: ${dir}`] };
+    }
+    if (entries.includes(DEFAULT_PROFILE_FILE)) {
+      const id = (await readFile(join(dir, DEFAULT_PROFILE_FILE), 'utf8')).trim();
+      if (!PROFILE_ID.test(id)) throw new Error('invalid saved default voice profile');
+      this.selectedDefault = id;
     }
     for (const entry of entries.filter((name) => name.endsWith('.json')).sort()) {
       try {
@@ -99,7 +108,7 @@ export class VoiceProfileRegistry {
   }
 
   defaultProfileId(): string | undefined {
-    return this.configuredDefault ?? this.profiles.keys().next().value;
+    return this.selectedDefault ?? this.configuredDefault ?? this.profiles.keys().next().value;
   }
 
   /** profile.voiceId 为空时回退环境变量音色 */
@@ -130,27 +139,48 @@ export class VoiceProfileRegistry {
     const validated = validateProfile(profile);
     const dir = this.dir;
     if (!dir) return this.upsert(validated);
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(validated.id)) {
+    if (!PROFILE_ID.test(validated.id)) {
       throw new Error(`invalid voice profile id for persistence: ${validated.id}`);
     }
     // 语音条及新通话只有在同版档案原子写回成功后，才可读到新声线。
-    const save = this.pendingSave.then(async () => {
+    return this.enqueueSave(async () => {
       const next = this.nextVersion(validated);
-      await mkdir(dir, { recursive: true });
-      const target = join(dir, `${next.id}.json`);
-      const tmp = join(dir, `.${next.id}.${process.pid}.tmp`);
-      try {
-        await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-        await rename(tmp, target);
-      } catch (error) {
-        await rm(tmp, { force: true }).catch(() => undefined);
-        throw error;
-      }
+      await this.writeAtomically(dir, `${next.id}.json`, JSON.stringify(next, null, 2));
       this.profiles.set(next.id, next);
       return next;
     });
+  }
+
+  setDefaultProfile(profile: VoiceProfile): Promise<VoiceProfile> {
+    return this.enqueueSave(async () => {
+      if (!PROFILE_ID.test(profile.id)) throw new Error('invalid default voice profile id');
+      if (this.profiles.get(profile.id) !== profile) {
+        throw new ProviderError('provider_busy', 'local', 'voice profile changed during selection');
+      }
+      if (this.selectedDefault !== profile.id) {
+        if (this.dir) await this.writeAtomically(this.dir, DEFAULT_PROFILE_FILE, profile.id);
+        this.selectedDefault = profile.id;
+      }
+      return profile;
+    });
+  }
+
+  private enqueueSave<T>(work: () => Promise<T>): Promise<T> {
+    const save = this.pendingSave.then(work);
     this.pendingSave = save.then(() => undefined, () => undefined);
     return save;
+  }
+
+  private async writeAtomically(dir: string, name: string, contents: string): Promise<void> {
+    await mkdir(dir, { recursive: true });
+    const tmp = join(dir, `.${name}.${process.pid}.tmp`);
+    try {
+      await writeFile(tmp, contents + '\n', 'utf8');
+      await rename(tmp, join(dir, name));
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 }
 

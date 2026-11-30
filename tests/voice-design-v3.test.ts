@@ -57,7 +57,7 @@ describe('VoiceDesignService 声音设计、持久化、重建与调度', () => 
     const db = openDatabase(join(dir, 'siren.db'));
     const assetsRepo = new VoiceAssetsRepository(db);
     const store = new MemoryObjectStore();
-    const profiles = new VoiceProfileRegistry();
+    const profiles = new VoiceProfileRegistry({}, 'before-selection');
     await profiles.loadFromDir(join(dir, 'voices'));
     const designer = makeFakeDesigner();
     const scheduler = new TtsScheduler(1, { queueTimeoutMs: 5000, runTimeoutMs: 5000, longJobQueueTimeoutMs: 5000 });
@@ -97,11 +97,15 @@ describe('VoiceDesignService 声音设计、持久化、重建与调度', () => 
     expect(res.profile.version).toBe(1);
     expect(res.profile.voiceId).toBe('lv_1');
     expect(assetsRepo.findById(res.referenceAssetId)).toBeDefined();
+    expect(svc.defaultProfileId()).toBe('before-selection');
+    expect((await svc.setDefaultProfile('jm_local')).id).toBe('jm_local');
+    expect((await svc.setDefaultProfile('jm_local')).version).toBe(1);
 
     // 2) 重启后新注册表从磁盘加载同一档案并可从持久参考资产重建本地缓存
-    const freshRegistry = new VoiceProfileRegistry();
+    const freshRegistry = new VoiceProfileRegistry({}, 'before-selection');
     const loaded = await freshRegistry.loadFromDir(join(dir, 'voices'));
     expect(loaded.loaded).toBe(1);
+    expect(freshRegistry.defaultProfileId()).toBe('jm_local');
     const svcAfterRestart = new VoiceDesignService({
       voiceDesign: designer,
       tts,
@@ -121,6 +125,9 @@ describe('VoiceDesignService 声音设计、持久化、重建与调度', () => 
     expect(preview.completeness).toBe('complete');
     expect(preview.audioWav.subarray(0, 4).toString('ascii')).toBe('RIFF');
     expect(preview.profileVersion).toBe(2);
+    await freshRegistry.persist({ ...rebuilt, id: 'unready', recipe: { ...rebuilt.recipe!, referenceAssetId: 'no-reference' } });
+    await expect(svcAfterRestart.setDefaultProfile('unready')).rejects.toMatchObject({ code: 'provider_not_ready' });
+    expect(svcAfterRestart.defaultProfileId()).toBe('jm_local');
     db.close();
   });
 

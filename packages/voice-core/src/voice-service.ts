@@ -118,7 +118,7 @@ export class VoiceService {
     const profile = this.resolveProfile(params.voiceProfileId);
     assertTtsProfileCompatible(profile, this.deps.asyncTtsName);
     const emotion = parseEmotion(params.emotion) ?? profile.defaultEmotion;
-    const style = resolveStyle(profile, { emotion, speed: params.speed });
+    const style = resolveStyle(profile, { emotion, speed: params.speed, direction: params.expression });
     const result = await this.synthesizeSpeech({
       text: params.text,
       ttsScript: params.ttsScript,
@@ -182,6 +182,7 @@ export class VoiceService {
     const inflight = this.speakInflight.get(params.operationId);
     if (inflight) {
       const joined = await inflight;
+      await this.assertOperationFingerprint(joined.record, params);
       return { audio: joined.audio, asset: await this.withAudioUrl(joined.record), replayed: true };
     }
     const job = this.speakNow({
@@ -207,21 +208,24 @@ export class VoiceService {
     existing: VoiceAssetRecord,
     params: SynthesizeParams & { operationId: string }
   ): Promise<void> {
-    const profile = this.resolveProfile(params.voiceProfileId);
-    const emotion = parseEmotion(params.emotion) ?? profile.defaultEmotion;
-    const style = resolveStyle(profile, { emotion, speed: params.speed });
+    // A retry with no explicit voice belongs to its original asset, even after a default change.
+    const profile = this.deps.profiles.has(existing.voiceProfile) ? this.resolveProfile(existing.voiceProfile) : undefined;
+    const originalVersion = profile && (profile.version ?? 0) === (existing.profileVersion ?? 0) ? profile : undefined;
+    const emotion = parseEmotion(params.emotion) ?? originalVersion?.defaultEmotion ?? existing.emotion;
     const format: AudioFormat = params.format ?? 'mp3';
     const mismatches: string[] = [];
     if (existing.text !== null && existing.text !== params.text) mismatches.push('text');
-    if (existing.voiceProfile !== profile.id) mismatches.push('voice_profile');
+    if (params.voiceProfileId !== undefined && existing.voiceProfile !== params.voiceProfileId) mismatches.push('voice_profile');
     if (existing.emotion !== null && existing.emotion !== emotion) mismatches.push('emotion');
-    if (existing.language !== null && existing.language !== (params.language ?? profile.language)) mismatches.push('language');
+    if (existing.language !== null && existing.language !== (params.language ?? originalVersion?.language ?? existing.language)) mismatches.push('language');
+    if ((existing.expression ?? null) !== (params.expression?.trim() || null)) mismatches.push('expression');
     if ((existing.ttsScript ?? null) !== (params.ttsScript ?? null)) mismatches.push('tts_script');
     // speed 与请求格式不在 DB 正本（DB audio_format=provider 实际产出格式，如 mock 恒 wav）：
     // 查 meta sidecar（操作路径资产必然写入）；sidecar 不可读/缺字段=无法证明一致，如实冲突
     const metaRaw = await this.deps.store.get(metaObjectKey(existing.objectKey)).catch(() => undefined);
     const meta = metaRaw ? (JSON.parse(metaRaw.toString('utf8')) as { speed?: unknown; requested_format?: unknown }) : undefined;
-    if (meta?.speed !== style.speed) mismatches.push('speed');
+    const speed = params.speed ?? originalVersion?.defaultSpeed ?? meta?.speed;
+    if (typeof meta?.speed !== 'number' || meta.speed !== speed) mismatches.push('speed');
     const requestFormat = meta?.requested_format ?? existing.audioFormat;
     if (requestFormat !== format) mismatches.push('format');
     if (mismatches.length > 0) throw new OperationFingerprintConflictError(params.operationId, mismatches);
@@ -231,9 +235,8 @@ export class VoiceService {
     const profile = this.resolveProfile(params.voiceProfileId);
     assertTtsProfileCompatible(profile, this.deps.asyncTtsName);
     const emotion = params.emotion ?? profile.defaultEmotion;
-    const baseStyle = resolveStyle(profile, { emotion, speed: params.speed });
-    const expression = params.expression?.trim() || baseStyle.direction || null;
-    const style = expression ? { ...baseStyle, direction: expression } : baseStyle;
+    const style = resolveStyle(profile, { emotion, speed: params.speed, direction: params.expression });
+    const expression = style.direction ?? null;
     const format: AudioFormat = params.format ?? 'mp3';
     const synthesized = await this.synthesizeSpeech({
       text: params.text,

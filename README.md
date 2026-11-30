@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-30（上海，本地候选）生产合成仅使用 Breeze，实时与文件识别使用腾讯或显式暂停。已保存的 Breeze 档案可设为默认，新的电话和语音条即时使用所选 ID，重放旧语音沿用原资产。试听与合成支持原生轻笑标记。[选路与档案接口](docs/PROVIDERS.md)
+
 - 2026-11-30（上海 16:43，生产）Siren `breeze-20261130-e090862` 已启用本机 Breeze 设计、试听、电话与语音条合成。就绪探测与宿主同版适配器的只读结果分别为 `local_tts.state=ready`、`active_tts=local`、`voiceDesign=true`。`VOICE_DEFAULT_PROFILE=zjm_v1` 对应char当次发起的设计档案名，保存成功即用于新的默认合成；上线核验时该档案尚未生成。此前的两份火山档案保留。实时与文件 ASR 仍为 `volc`。Siren 数据库备份 `~/Backups/siren-breeze-20261130-004310/`。
 
 - 2026-11-30（上海，本地候选）通话使用 oído 的逐段采样归属过滤本人输入。点静音提交此前已说内容，明确要求等待时保留同一回合。配套契约见[通话协议](docs/REALTIME_PROTOCOL.md)。
@@ -94,7 +96,7 @@ pnpm dev
 
 ## Provider与Core
 
-- `ASR_PROVIDER=volc|mock`；`ASYNC_TTS_PROVIDER`/`REALTIME_TTS_PROVIDER=volc|elevenlabs|mock`。
+- 生产候选的实时与文件识别使用腾讯，`ASR_PROVIDER=disabled` 可显式暂停识别。电话、语音条、捏声和试听均使用本机 Breeze。火山配置不能用于生产选路。
 - 火山支持`VOLC_API_KEY`或`VOLC_APP_ID`+`VOLC_ACCESS_TOKEN`。流式ASR、批量ASR、TTS资源和端点说明见[PROVIDERS](docs/PROVIDERS.md)。
 - 个人音色放`data/voices/*.json`（gitignore）；空voiceId按档案provider读取环境兜底。实际TTS链路必须与档案provider匹配，不再用ASR或其他TTS供应商的并集放行。混合链路需选择匹配档案，不自动跨供应商映射音色ID。
 - 复刻音色与系统音色资源不同；真实资源开通、音色和听感本批未核实，不能复制历史声明当新验收。

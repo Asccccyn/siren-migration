@@ -6,7 +6,7 @@ import http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { ProviderError, type EnvironmentObservation, type VoiceProfile } from '@siren/contracts';
-import { LocalTtsProvider, buildInstruction } from '@siren/provider-local-tts';
+import { LocalTtsProvider, breezeSpeechText, buildInstruction } from '@siren/provider-local-tts';
 import { TencentStreamAsrProvider, buildHotwordList, buildSignedUrl } from '@siren/provider-tencent-asr';
 import { createLogger } from '@siren/telemetry';
 import { EnvironmentObserver } from '@siren/voice-core';
@@ -162,13 +162,23 @@ describe('LocalTtsProvider 协议与边界测试', () => {
     expect(buildInstruction({ emotion: 'neutral' }, '沉稳')).toContain('沉稳');
   });
 
+  it('把笑声放在标注的位置，保留普通文字、拟声词和字音引用', () => {
+    const direction = '句间稍停，最后一句破功笑出来';
+    expect(breezeSpeechText('先慢一点。……噗，说完我自己都想笑。', direction)).toBe('先慢一点。……(chuckles)，说完我自己都想笑。');
+    expect(breezeSpeechText('我说“噗”这个字。噗通一声。', direction)).toBe('我说“噗”这个字。噗通一声。');
+    expect(breezeSpeechText('噗。', '不要笑')).toBe('噗。');
+    expect(breezeSpeechText('嗯。[轻笑]再说。')).toBe('嗯。(chuckles)再说。');
+  });
+
   it('奇数网络块边界正确拼接为完整 16-bit PCM 采样；区分 complete / truncated / unconfirmed', async () => {
     const modeRef = { finish: 'eos' as 'eos' | 'frame_limit' | 'none' };
+    const spoken: string[] = [];
     const wsSrv = await startWsServer((ws) => {
       ws.send(JSON.stringify({ type: 'ready', sample_rate: 24000 }));
       ws.on('message', (raw) => {
-        const msg = JSON.parse(String(raw)) as { type?: string };
+        const msg = JSON.parse(String(raw)) as { type?: string; text?: string };
         if (msg.type === 'end') {
+          spoken.push(msg.text!);
           ws.send(JSON.stringify({ type: 'speaking' }));
           // 故意发 3 字节 + 5 字节（奇数边界），总计 8 字节 = 4 个 PCM16 采样
           ws.send(Buffer.from([0x01, 0x02, 0x03]), { binary: true });
@@ -189,7 +199,11 @@ describe('LocalTtsProvider 协议与边界测试', () => {
 
     // 1) EOS → complete，且 3+5 字节拼成偶数长度的 8 字节完整采样
     modeRef.finish = 'eos';
-    const r1 = await provider.synthesize({ text: '测试', profile: LOCAL_PROFILE, style: { emotion: 'warm' }, format: 'pcm' });
+    const r1 = await provider.synthesize({ text: '……噗，说完就笑了。', profile: LOCAL_PROFILE, style: { emotion: 'warm', direction: '最后笑出来' }, format: 'pcm' });
+    expect(spoken[0]).toBe('……(chuckles)，说完就笑了。');
+    const designed = await provider.designVoice({ description: '自然轻笑', sampleText: '你好。[轻笑]明天见。' });
+    expect(designed.sampleText).toBe(spoken[1]);
+    expect(designed.sampleText).toBe('你好。(chuckles)明天见。');
     expect(r1.completeness).toBe('complete');
     expect(r1.audio).toEqual(Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]));
 

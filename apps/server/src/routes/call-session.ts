@@ -1,6 +1,7 @@
 /** POST /v1/calls（规范第 14/36 节）：创建实时通话 + 短生命周期 token（上下文在此冻结） */
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { ProviderError } from '@siren/contracts';
 import { sanitizeHotwords } from '@siren/voice-core';
 import type { CallCenter as CallCenterType } from '@siren/voice-core';
 
@@ -88,6 +89,9 @@ export function registerCallSessionRoutes(app: FastifyInstance, deps: CallSessio
         hotwords: sanitizeHotwords(parsed.data.hotwords)
       });
     } catch (error) {
+      if (error instanceof ProviderError && error.provider === 'disabled') {
+        return reply.code(503).send({ error: 'asr_unavailable', message: error.message });
+      }
       if ((error as Error).message === 'call_capacity_reached') {
         await reply.code(503).send({ error: 'call_capacity_reached', message: '并发通话已达上限' });
         return;

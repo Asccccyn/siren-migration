@@ -14,6 +14,7 @@ import type {
   TtsProvider,
   VoiceDesignProvider
 } from '@siren/contracts';
+import { ProviderError } from '@siren/contracts';
 import { HttpCoreBridge, MockCoreBridge } from '@siren/core-bridge';
 import type { CoreBridge } from '@siren/core-bridge';
 import { ElevenLabsTtsProvider } from '@siren/provider-elevenlabs';
@@ -60,9 +61,22 @@ export interface ProviderBundle {
   dispose?: () => void;
 }
 
+// An explicitly suspended recognizer never opens a provider connection or returns a fake transcript.
+const asrDisabled = async (): Promise<never> => {
+  throw new ProviderError('provider_unavailable', 'disabled', '语音识别已暂停，请配置腾讯 ASR。');
+};
+const disabledRecognizer: AsrProvider = { createStream: asrDisabled, transcribe: asrDisabled };
+
 export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBundle {
   const warnings: string[] = [];
   const isProd = config.env === 'production' && !config.allowMockInProduction;
+  if (config.env === 'production' && Object.values(config.providers).includes('volc')) {
+    throw new Error('火山已退出生产语音链。合成请选择 local，识别请选择 tencent 或显式 disabled。');
+  }
+  const productionTts = (p: string) => p === 'local' || (p === 'mock' && config.allowMockInProduction);
+  if (config.env === 'production' && ![config.providers.asyncTts, config.providers.realtimeTts].every(productionTts)) {
+    throw new Error('生产语音条与实时合成都使用本地 Breeze（local）');
+  }
   const disposeHooks: (() => void)[] = [];
 
   // --- ASR（实时流） ---
@@ -87,7 +101,9 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     return tencentBatch;
   };
   const volcAsrReady = Boolean((config.volc.appId && config.volc.accessToken) || config.volc.apiKey);
-  if (asrName === 'mock') {
+  if (asrName === 'disabled') {
+    asr = disabledRecognizer;
+  } else if (asrName === 'mock') {
     assertMockAllowed(isProd, 'ASR_PROVIDER');
     asr = new MockAsrProvider();
   } else if (asrName === 'volc' && volcAsrReady) {
@@ -125,7 +141,10 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   let asrBatch: BatchAsrProvider;
   let asrBatchName: string | null;
   if (config.providers.asrBatch) {
-    if (config.providers.asrBatch === 'tencent') {
+    if (config.providers.asrBatch === 'disabled') {
+      asrBatch = disabledRecognizer;
+      asrBatchName = 'disabled';
+    } else if (config.providers.asrBatch === 'tencent') {
       asrBatch = getTencentBatch();
       asrBatchName = 'tencent';
     } else if (config.providers.asrBatch === 'volc') {
@@ -139,11 +158,14 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
       asrBatch = new MockAsrProvider();
       asrBatchName = 'mock';
     } else {
-      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 tencent | volc | mock）`);
+      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 tencent | disabled | mock，volc 仅历史测试）`);
     }
   } else if (asrName === 'tencent') {
     asrBatch = getTencentBatch();
     asrBatchName = 'tencent';
+  } else if (asrName === 'disabled') {
+    asrBatch = disabledRecognizer;
+    asrBatchName = 'disabled';
   } else if (asrName.startsWith('mock')) {
     asrBatch = asr;
     asrBatchName = 'mock';

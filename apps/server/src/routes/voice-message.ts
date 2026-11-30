@@ -129,6 +129,10 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
       });
     } catch (error) {
       if (error instanceof FieldDecryptionError) throw error;
+      if (error instanceof ProviderError && error.provider === 'disabled') {
+        await reply.code(503).send({ error: 'asr_unavailable', message: error.message });
+        return;
+      }
       if (error instanceof ProviderError && error.code === 'asr_failed') {
         // P6 §10.2：provider 失败不静默——脱敏分类入日志（errorFields 白名单 + 短消息）
         logger.warn('transcribe_provider_failed', { ...errorFields(error), message: String(error.message).slice(0, 120) });

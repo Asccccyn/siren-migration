@@ -75,6 +75,23 @@ export class VoiceDesignService {
     return this.deps.voiceDesign.capabilities();
   }
 
+  defaultProfileId(): string | undefined {
+    return this.deps.profiles.defaultProfileId();
+  }
+
+  async setDefaultProfile(id: string): Promise<VoiceProfile> {
+    const profile = this.deps.profiles.get(id, id);
+    assertTtsProfileCompatible(profile, this.deps.activeTtsName);
+    if (profile.provider !== 'local' || !profile.voiceId || !profile.recipe) {
+      throw new ProviderError('provider_not_ready', 'local', 'select a saved Breeze voice');
+    }
+    const asset = this.deps.assetsRepo.findById(profile.recipe.referenceAssetId);
+    if (!asset || asset.completeness !== 'complete' || !await this.deps.store.exists(asset.objectKey)) {
+      throw new ProviderError('provider_not_ready', 'local', 'the voice reference audio is unavailable');
+    }
+    return this.deps.profiles.setDefaultProfile(profile);
+  }
+
   listProfiles(): VoiceProfile[] {
     return this.deps.profiles.list();
   }

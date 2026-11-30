@@ -7,6 +7,7 @@
  * - 活动通话数在这里维护（活动通话内不启动长时间占槽的声音设计/编码）
  */
 import { randomUUID } from 'node:crypto';
+import { ProviderError } from '@siren/contracts';
 import { DEFAULT_LOCAL_EOU_URL, LocalAudioEndpointJudge } from './local-audio-endpoint.ts';
 import type { CallTurnAudio, RealtimeVoiceProvider, StreamAsrProvider, TtsProvider } from '@siren/contracts';
 import type { CoreBridge } from '@siren/core-bridge';
@@ -140,6 +141,9 @@ export class CallCenter {
 
   async createCall(params: { conversationId?: string; voiceProfileId?: string; hotwords?: string[] }): Promise<CreateCallResult> {
     if (this.stopping) throw new Error('call_service_stopping');
+    if (this.deps.asrName === 'disabled') {
+      throw new ProviderError('provider_unavailable', 'disabled', '语音识别已暂停，请配置腾讯 ASR。');
+    }
     // S1011-025：全局并发通话上限——实时 ASR/TTS 是计费资源，超限拒绝新通话
     if (this.sessions.size >= this.deps.config.maxConcurrentCalls) {
       throw new Error('call_capacity_reached');

@@ -16,12 +16,13 @@ export function parseEmotion(input: string | undefined | null): SirenEmotion | u
 
 export function resolveStyle(
   profile: VoiceProfile,
-  overrides: { emotion?: SirenEmotion; intensity?: number; speed?: number } = {}
+  overrides: { emotion?: SirenEmotion; intensity?: number; speed?: number; direction?: string } = {}
 ): VoiceStyle {
   return {
     emotion: overrides.emotion ?? profile.defaultEmotion,
     intensity: overrides.intensity,
-    speed: overrides.speed ?? profile.defaultSpeed
+    speed: overrides.speed ?? profile.defaultSpeed,
+    ...(overrides.direction?.trim() ? { direction: overrides.direction.trim() } : {})
   };
 }
 

@@ -37,6 +37,7 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
   app.get('/v1/voice-profiles', async (_request, reply) => {
     await reply.code(200).send({
       active_tts: deps.activeTts,
+      default_profile_id: deps.voiceDesign.defaultProfileId() ?? null,
       capabilities: deps.voiceDesign.capabilities(),
       tts_queue: deps.ttsScheduler.pending(),
       profiles: deps.voiceDesign.listProfiles().map((p) => ({
@@ -98,6 +99,16 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
       await sendVoiceDesignError(reply, error);
     } finally {
       reply.raw.off('close', onClose);
+    }
+  });
+
+  app.post('/v1/voice-profiles/:id/default', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const selected = await deps.voiceDesign.setDefaultProfile(id);
+      return reply.send({ default_profile_id: selected.id, version: selected.version ?? 0 });
+    } catch (error) {
+      return sendVoiceDesignError(reply, error);
     }
   });
 

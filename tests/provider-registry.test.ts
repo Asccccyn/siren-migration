@@ -34,6 +34,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
     const config = loadConfig({
       NODE_ENV: 'development',
       ASR_PROVIDER: 'mock',
+      ASYNC_TTS_PROVIDER:'mock', REALTIME_TTS_PROVIDER:'mock',
       R2_ACCOUNT_ID: 'acc',
       R2_ACCESS_KEY_ID: 'key',
       R2_SECRET_ACCESS_KEY: 'secret',
@@ -44,17 +45,24 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
     expect(bundle.active.storage).toBe('r2:siren-voice');
   });
 
-  it('生产环境缺少凭据直接拒绝启动（Mock 禁入生产）', () => {
-    const config = loadConfig({ NODE_ENV: 'production', ASR_PROVIDER: 'volc' });
-    expect(() => buildProviders(config, silentLogger)).toThrow(/VOLC_APP_ID/);
+  it('生产环境禁止四条选路重新启用火山；无凭据时可显式暂停识别而保留 Breeze', async () => {
+    const env = { NODE_ENV:'production', ASR_PROVIDER:'disabled', LOCAL_TTS_MODEL_REVISION:'test-model',
+      LOCAL_TTS_SERVER_REVISION:'test-server', SIREN_CORE_BRIDGE:'http', CORE_BASE_URL:'http://127.0.0.1:1' };
+    for (const key of ['ASR_PROVIDER','ASR_BATCH_PROVIDER','REALTIME_TTS_PROVIDER','ASYNC_TTS_PROVIDER']) {
+      expect(() => buildProviders(loadConfig({...env,[key]:'volc',VOLC_API_KEY:'synthetic'}))).toThrow(/火山已退出/);
+    }
+    const bundle = buildProviders(loadConfig(env));
+    expect(bundle.active).toMatchObject({asr:'disabled',asrBatch:'disabled',asyncTts:'local',realtimeTts:'local'});
+    await expect(bundle.asr.createStream({language:'zh-CN'},{})).rejects.toMatchObject({provider:'disabled'});
+    await expect(bundle.asrBatch.transcribe({audio:Buffer.alloc(640),format:'wav'})).rejects.toMatchObject({provider:'disabled'});
   });
 
   it('生产环境 MockCoreBridge 被拒绝；豁免开关可放开（仅调试）', () => {
     const env = {
       NODE_ENV: 'production',
-      ASR_PROVIDER: 'volc',
-      VOLC_APP_ID: 'app',
-      VOLC_ACCESS_TOKEN: 'token',
+      ASR_PROVIDER: 'disabled',
+      LOCAL_TTS_MODEL_REVISION:'test-model',
+      LOCAL_TTS_SERVER_REVISION:'test-server',
       SIREN_CORE_BRIDGE: 'mock',
       CORE_BASE_URL: ''
     };
@@ -106,6 +114,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   it('Provider 可替换：bundle 对象满足接口（duck typing 检查）', () => {
     const config = loadConfig({
       NODE_ENV: 'development',
+      LOCAL_TTS_MODEL_REVISION: 'test-model', LOCAL_TTS_SERVER_REVISION: 'test-server',
       TENCENT_ASR_APP_ID: '1250000001',
       TENCENT_ASR_SECRET_ID: 'sid',
       TENCENT_ASR_SECRET_KEY: 'skey'
@@ -124,7 +133,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   });
 
   it('显式 mock provider 在开发环境直接可用', () => {
-    const config = loadConfig({ NODE_ENV: 'development', ASR_PROVIDER: 'mock' });
+    const config = loadConfig({ NODE_ENV: 'development', ASR_PROVIDER: 'mock', ASYNC_TTS_PROVIDER:'mock', REALTIME_TTS_PROVIDER:'mock' });
     const bundle = buildProviders(config, silentLogger);
     expect(bundle.asr).toBeInstanceOf(MockAsrProvider);
     expect(bundle.asyncTts).toBeInstanceOf(MockTtsProvider);
@@ -151,7 +160,7 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
 describe('Provider/配置近邻回归', () => {
   it.each(['', ' ', '\t\n'])('生产拒绝空或空白R2 bucket %j，装配共享同一判定', (bucket) => {
     const config = loadConfig({ NODE_ENV: 'production', SIREN_ALLOW_MOCK_IN_PRODUCTION: 'true',
-      ASR_PROVIDER: 'mock',
+      ASR_PROVIDER: 'mock', ASYNC_TTS_PROVIDER:'mock', REALTIME_TTS_PROVIDER:'mock',
       SIREN_INTERNAL_TOKEN: 'synthetic', SIREN_SIGNING_SECRET: 'synthetic',
       R2_ACCOUNT_ID: 'a', R2_ACCESS_KEY_ID: 'k', R2_SECRET_ACCESS_KEY: 's', R2_BUCKET: bucket });
     expect(config.r2.bucket).toBe('');
@@ -161,7 +170,7 @@ describe('Provider/配置近邻回归', () => {
   });
 
   it('R2配置统一去除边缘空格，正常值仍使用R2（不进行请求）', () => {
-    const config = loadConfig({ ASR_PROVIDER: 'mock', R2_ACCOUNT_ID: ' a ', R2_ACCESS_KEY_ID: ' k ', R2_SECRET_ACCESS_KEY: ' s ', R2_BUCKET: ' example-bucket ' });
+    const config = loadConfig({ ASR_PROVIDER: 'mock', ASYNC_TTS_PROVIDER:'mock', REALTIME_TTS_PROVIDER:'mock', R2_ACCOUNT_ID: ' a ', R2_ACCESS_KEY_ID: ' k ', R2_SECRET_ACCESS_KEY: ' s ', R2_BUCKET: ' example-bucket ' });
     expect(config.r2).toEqual({ accountId: 'a', accessKeyId: 'k', secretAccessKey: 's', bucket: 'example-bucket' });
     const bundle = buildProviders(config, silentLogger);
     try { expect(bundle.active.storage).toBe('r2:example-bucket'); } finally { bundle.dispose?.(); }
@@ -193,6 +202,27 @@ describe('Provider/配置近邻回归', () => {
       expect(reloaded.get(undefined, reloaded.defaultProfileId()!)).toEqual(selected());
       expect(reloaded.has('main')).toBe(true);
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it('切换默认后重投旧语音仍取原音，新的语音使用新档案，改变语气的同键请求冲突', async () => {
+    const base = buildTestVoice();
+    const profiles = new VoiceProfileRegistry();
+    profiles.loadSync([{...TEST_PROFILE,id:'one',defaultSpeed:0.9},{...TEST_PROFILE,id:'two',defaultSpeed:1.1}]);
+    const voice = new VoiceService({config:testConfig(),logger:silentLogger,asr:base.asr,asyncTts:base.tts,
+      ttsScheduler:unlimitedScheduler(),core:base.core,store:base.store,assetsRepo:base.assetsRepo,
+      sessionsRepo:base.sessionsRepo,turnsRepo:base.turnsRepo,profiles,asrName:'mock',asyncTtsName:'mock'});
+    try {
+      const params = {text:'原来这一句。',operationId:'asset-before-selection',expression:'最后一句轻笑'};
+      const first = await voice.synthesizeWithOperation(params);
+      await profiles.setDefaultProfile(profiles.get('two','two'));
+      const replay = await voice.synthesizeWithOperation(params);
+      expect(replay.replayed).toBe(true);
+      expect(replay.asset.id).toBe(first.asset.id);
+      expect(replay.audio).toEqual(first.audio);
+      expect((await voice.synthesizeWithOperation({...params,operationId:'new-selection'})).asset.voiceProfile).toBe('two');
+      await expect(voice.synthesizeWithOperation({...params,expression:'轻声'})).rejects.toMatchObject({name:'OperationFingerprintConflictError'});
+      expect(base.tts.calls.batchCount).toBe(2);
+    } finally {base.db.close();}
   });
 
   it('voice profile按本次TTS供应商匹配，支持bidi别名和mock占位', () => {

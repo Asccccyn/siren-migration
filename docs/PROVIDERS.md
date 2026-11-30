@@ -8,8 +8,8 @@ interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; s
 ```
 
 选择由环境变量控制：
-- `ASR_PROVIDER` 支持 `volc` / `tencent` / `mock`（`ASR_BATCH_PROVIDER` 可单独覆盖语音条批量转写，默认跟随 `ASR_PROVIDER` 同族实现）。
-- `ASYNC_TTS_PROVIDER` 与 `REALTIME_TTS_PROVIDER` 支持 `volc` / `local` / `elevenlabs` / `mock`。
+- 生产实时识别和文件识别使用 `tencent`。`ASR_BATCH_PROVIDER` 默认跟随 `ASR_PROVIDER`。显式 `disabled` 会暂停对应识别，继续提供 Breeze 捏声、试听和音频合成。
+- `ASYNC_TTS_PROVIDER` 与 `REALTIME_TTS_PROVIDER` 默认使用 `local`。生产合成为本机 Breeze，显式火山选路会在装配时报告配置错误。
 - 档案必须匹配实际 TTS 链路，绝不自动跨供应商复用音色 ID，也绝不从 `local` 静默回退到 `volc`。
 
 开发环境缺少凭据时（除显式选择 `local` / `tencent` 必须 fail-fast 外）回退 Mock 并打警告；**生产环境直接拒绝启动**（`SIREN_ALLOW_MOCK_IN_PRODUCTION=true` 只豁免 mock provider 一组，不豁免 token / 签名 / R2 完整性检查）。
@@ -43,29 +43,31 @@ python3.12 -m venv ~/Projects/siren-local-eou/venv-0.3.0
   - `piece_end.reason === "eos"` → `completeness: "complete"`；`reason === "frame_limit"` → `completeness: "truncated"`；未收到 `piece_end` 而连接结束 → `completeness: "unconfirmed"`。
   - **真取消**：`AbortSignal` 触发时发送 `cancel` 并等待服务端回执 `cancelled` 后再释放槽位；正常 `done` 立即关闭连接，不附加等待延迟。
 - **声音设计与持久档案**：
-  - `VOICE_DEFAULT_PROFILE` 可指向由声音设计创建的正式档案。设计保存成功后，电话和普通语音条立即按同一 ID 取声。等待设计时，明确指定了默认 ID 的请求会报告档案缺失。原有档案可按 ID 查询。
+  - `VOICE_DEFAULT_PROFILE` 指定初始默认档案。`POST /v1/voice-profiles/{id}/default` 可选择已保存且有完整参考音频的 Breeze 档案，选择保存在档案目录的 `.default-profile`，重启后仍优先使用。新建通话和普通语音条采用所选档案，已签发通话继续使用其快照。`GET /v1/voice-profiles` 返回当前 `default_profile_id`。
   - 支持 `GET /v1/voice-profiles`、`POST /v1/voice-profiles/design`、`POST /v1/voice-profiles/:id/rebuild`、`POST /v1/voice-profiles/:id/preview`。
   - 声音设计生成的参考音频写入持久化 `VoiceAssetsRepository` + `ObjectStore`（不放 tmp），音色档案原子写入 `data/voices/<id>.json`（记录 `voice_design_recipe`、`reference_asset_id`、`server_revision`、`model_revision`）。服务端缓存清空后可通过 `/rebuild` 从参考资产恢复。
   - 表达归一化后的 `direction` / `emotion` 映射为中文表达指令透传给本地服务端；动作标签不进入发音正文。
 - **单推理槽调度**：`LOCAL_TTS_SLOTS=1`，所有合成入口统一经 `TtsScheduler` 串行排队，避免并发触发服务端 `409 busy`。
 - **实测基准（M6 24 GiB，与现役 Qwen4B / oído / Siren / estómago 共存）**：冷启动约 90s（建议作为常驻回环进程运行），RSS 稳定约 1.46 GiB，热态首包 TTFB 242–325 ms，长短句 RTF 0.874–0.902（< 1.0），中途取消释放耗时 313 ms。音色听感/审美需由用户试听拍板。
 
+Breeze 朗读台词支持原生 `(chuckles)` 和 `(laughs)`。有明确笑意指示时，独立的“噗”会转换为轻笑。引述字音和词内的“噗通”按原文。设计参考文本记录实际送入模型的台词。
+
 ## 腾讯云 ASR（packages/providers/tencent-asr）
 
-- **定位**：默认主用 ASR Provider（实时电话流 + 录音文件极速版语音条转写），与火山凭据完全隔离（`TENCENT_ASR_APP_ID` / `TENCENT_ASR_SECRET_ID` / `TENCENT_ASR_SECRET_KEY`）。选择 `ASR_PROVIDER=tencent` 时三项缺一即拒绝启动，不静默切回火山。火山 TTS 及其凭据保持独立不变。
+- **定位**：默认主用 ASR Provider（实时电话流 + 录音文件极速版语音条转写），与火山凭据完全隔离（`TENCENT_ASR_APP_ID` / `TENCENT_ASR_SECRET_ID` / `TENCENT_ASR_SECRET_KEY`）。选择 `ASR_PROVIDER=tencent` 时三项缺一即拒绝启动，不静默切回火山。获得数字 AppID 后，使用有 ASR 权限的子用户密钥。SecretKey 仅在创建时可见。[腾讯云语音识别接入](https://cloud.tencent.com/document/product/1093/54362)
 - **实时协议（v2 WebSocket）**：默认 `wss://asr.cloud.tencent.com/asr/v2/{appId}`。签名原文按原始键值字典序计算 HMAC-SHA1，传输 URL 单独做 URL 编码（与官方 SDK `format_sign_string`/`sign` 一致）；等待应用握手 `code=0` 回执后按音频时间节流补发 6400 字节分包，按 `result.index` 与 `slice_type`（含同文本 `1→2` 稳定性变化）上报快照，`end` 后仅在收到 `final=1` 时记完整结束，提前关闭或超时按 `degraded`/`failed` 透传原因；支持连接级 `hotword_list`（权重裁剪至 `1–11`）及表级 `TENCENT_ASR_HOTWORD_ID`。
-- **语音条批量转写（录音文件识别极速版 `asr/flash/v1`）**：默认 `TENCENT_ASR_BATCH_URL=https://asr.cloud.tencent.com/asr/flash/v1`，随 `ASR_PROVIDER=tencent` 自动启用（也可用 `ASR_BATCH_PROVIDER=tencent|volc` 显式覆盖）。
+- **语音条批量转写（录音文件识别极速版 `asr/flash/v1`）**：默认 `TENCENT_ASR_BATCH_URL=https://asr.cloud.tencent.com/asr/flash/v1`，随 `ASR_PROVIDER=tencent` 自动启用（也可用 `ASR_BATCH_PROVIDER=tencent|disabled` 显式覆盖）。
 - **验证状态**：官方 SDK 中文热词签名向量、握手回执前零 PCM、同文本稳定态切换、异常关闭降级/失败及批量文件识别已通过本地隔离协议测试；**生产切换与真实腾讯云在线验收须另行授权执行**。
 
-## 火山 ASR（packages/providers/volc-asr）
+## 历史火山 ASR 适配器（packages/providers/volc-asr）
 
 > **隔离与保留原则**：生产现有 `VOLC_API_KEY` / `VOLC_APP_ID` / `VOLC_ACCESS_TOKEN` 完整保留、不可删除或改名；作为当前生产默认链路及显式切换时的独立 Provider，绝不作为 `local` 的静默兜底。
 
 - **批量**：`POST {VOLC_ASR_BATCH_URL}`（默认 `https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash`），Header `X-Api-App-Key` / `X-Api-Access-Key` / `X-Api-Resource-Id`（默认 `volc.bigasr.auc_turbo`）/ `X-Api-Request-Id` / `X-Api-Sequence: -1`；成败看响应头 `X-Api-Status-Code=20000000`。
 - **流式**：大模型流式识别 v3 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`（支持 `VOLC_API_KEY` 单头鉴权或双件套）。partial 覆盖式更新；`definite=true` 的 final 只提交一次；支持热词注入。
-- 真实验收：`VOLC_REAL_INTEGRATION=1` 运行 `tests/volc-real-integration.test.ts`。
+- 旧适配器的两项真实供应商测试默认跳过，现役生产装配不接受火山。
 
-## 火山 TTS（packages/providers/volc-tts）
+## 历史火山 TTS 适配器（packages/providers/volc-tts）
 
 - **批量**：`POST {VOLC_TTS_URL}`（API-key 单钥账号经双向流式聚合等价实现）。
 - **实时**：v3 双向流式 `wss://openspeech.bytedance.com/api/v3/tts/bidirection`，支持多路复用与 session 级 `CancelSession(101) → SessionCanceled(151)` 真取消。
