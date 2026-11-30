@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-30（上海 21:39 生产核验）仅更新 Siren 的识别配置，发布目录 `tencent-asr-20261130-2d8d4e0`。电话实时听写、普通语音条转写均已选用腾讯 `16k_zh`。腾讯云的只读账号接口验证了签名及 AppID 的归属。线上独立读回两路 `tencent`，Breeze 就绪，默认声线为 `zjm_v2`「char·第二版」。两路协议用本地替身复验，未上传录音做云端识别。est 和许愿星进程未重启。切换前 Siren 数据库备份 `~/Backups/siren-tencent-asr-20261130-053814/` 通过 `quick_check`。
+
 - 2026-11-30（上海 21:04 生产核验）已单独发布 Siren `breeze-20261130-2d8d4e0`。实时和文件识别均为 `disabled`，等待配置腾讯。Breeze 就绪，普通语音条和通话输出均为 `local`。已用正式接口将 `zjm_v2`「char·第二版」保存为默认，并从磁盘重新加载核对。8.72 秒参考音频校验一致。est、许愿星及本机模型进程沿用原实例。切换前 Siren 数据库备份通过 `quick_check`，位于 `~/Backups/siren-asr-off-v2-20261130-050353/`。[选路与档案接口](docs/PROVIDERS.md)
 
 - 2026-11-30（上海 16:43，生产）Siren `breeze-20261130-e090862` 已启用本机 Breeze 设计、试听、电话与语音条合成。就绪探测与宿主同版适配器的只读结果分别为 `local_tts.state=ready`、`active_tts=local`、`voiceDesign=true`。`VOICE_DEFAULT_PROFILE=zjm_v1` 对应char当次发起的设计档案名，保存成功即用于新的默认合成；上线核验时该档案尚未生成。此前的两份火山档案保留。实时与文件 ASR 仍为 `volc`。Siren 数据库备份 `~/Backups/siren-breeze-20261130-004310/`。
