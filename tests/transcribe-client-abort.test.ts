@@ -88,7 +88,7 @@ class HeldAsr implements BatchAsrProvider {
 }
 
 /** 悬停的 ffmpeg 子进程：不输出、不退出——转码"仍在进行" */
-function stalledFfmpeg(): { child: unknown; killedWith: () => string | undefined } {
+function stalledFfmpeg(): { child: unknown; killedWith: () => string | undefined; close: () => void } {
   const child = Object.assign(new EventEmitter(), {
     stdout: new PassThrough(),
     stderr: new PassThrough(),
@@ -99,7 +99,7 @@ function stalledFfmpeg(): { child: unknown; killedWith: () => string | undefined
     signal = sent;
     return true;
   };
-  return { child, killedWith: () => signal };
+  return { child, killedWith: () => signal, close: () => { child.emit('close', null, signal); } };
 }
 
 const wav = (): Buffer => buildWav(Buffer.alloc(3200), 16000);
@@ -215,13 +215,17 @@ describe('provider 边界', () => {
       }
     });
     const controller = new AbortController();
+    let finished = false;
     const pending = provider
       .transcribe({ audio: Buffer.alloc(3200), format: 'audio/webm;codecs=opus' }, controller.signal)
-      .catch((error: unknown) => error);
+      .catch((error: unknown) => error).finally(() => { finished = true; });
     expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1); // 转码已启动，子进程悬停
     controller.abort();
-    expect(await pending).toMatchObject({ name: 'AbortError' });
     expect(ffmpeg.killedWith()).toBe('SIGKILL');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(finished).toBe(false);
+    ffmpeg.close();
+    expect(await pending).toMatchObject({ name: 'AbortError' });
 
     // 已取消的调用：不启动转码
     await expect(provider.transcribe({ audio: Buffer.alloc(3200), format: 'audio/webm' }, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });

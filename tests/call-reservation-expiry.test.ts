@@ -16,8 +16,7 @@ import { CallEventsRepository, CallSessionsRepository, openDatabase } from '@sir
 import { CallCenter, CallEventNotifier, FillerManager } from '@siren/voice-core';
 import { buildTestApp, silentLogger, testConfig, testProfiles, unlimitedScheduler, waitFor } from './helpers.ts';
 
-function buildCenter(posted: CallEvent[], extraEnv: Record<string, string> = {}) {
-  const db = openDatabase(':memory:');
+function buildCenter(posted: CallEvent[], extraEnv: Record<string, string> = {}, db = openDatabase(':memory:')) {
   const notifier = new CallEventNotifier({
     store: new CallEventsRepository(db),
     logger: silentLogger,
@@ -89,6 +88,41 @@ describe('预留过期由正本收口', () => {
       session.destroy('test_cleanup');
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('到期保存终态遇到 SQLite 写锁，下轮可重试且旧 token 始终不能握手', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'siren-expiry-lock-'));
+    const dbFile = join(root, 'siren.sqlite');
+    const database = openDatabase(dbFile);
+    const writer = openDatabase(dbFile);
+    database.pragma('busy_timeout = 0');
+    vi.useFakeTimers();
+    try {
+      const posted: CallEvent[] = [];
+      const { center, notifier } = buildCenter(posted, { CALL_TOKEN_TTL_S: '1' }, database);
+      const reserved = await center.createCall({ conversationId: 'primary' });
+
+      writer.exec('BEGIN IMMEDIATE');
+      try {
+        await vi.advanceTimersByTimeAsync(61_000);
+        expect(center.verifyToken(reserved.callId, reserved.token)).toBeNull();
+        expect(center.describeCall(reserved.callId)?.db_status).toBe('active');
+      } finally {
+        writer.exec('ROLLBACK');
+      }
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(center.describeCall(reserved.callId)?.db_status).toBe('ended');
+      expect(center.verifyToken(reserved.callId, reserved.token)).toBeNull();
+      await notifier.settled();
+      expect(posted).toEqual([expect.objectContaining({ type: 'ended', had_session: false })]);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      writer.close();
+      database.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

@@ -119,7 +119,16 @@ export class CallCenter {
 
   constructor(private readonly deps: CallCenterDeps) {
     // token 到期（周期清扫或握手时发现过期）= 预留结束：与取消预留同一条路，由正本写权威 ended
-    this.tokens = new CallTokenStore(deps.config.callTokenTtlS, (callId) => this.terminateReservation(callId));
+    this.tokens = new CallTokenStore(deps.config.callTokenTtlS, (callId) => {
+      try {
+        this.terminateReservation(callId);
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code ?? 'UNKNOWN';
+        this.deps.logger.warn('call_reservation_expiry_failed', { call_id: callId, code });
+        return false;
+      }
+    });
     this.voice = new CascadeRealtimeProvider({
       name: `cascade(${deps.asrName ?? 'asr'}+${deps.ttsName ?? 'tts'})`,
       asr: deps.realtimeAsr,
@@ -288,8 +297,8 @@ export class CallCenter {
     if (this.sessions.has(callId)) return 'session_active';
     const row = this.deps.sessionsRepo?.findById(callId);
     if (!row || row.status !== 'active') return 'not_found';
-    this.tokens.revokeByCall(callId);
     this.deps.sessionsRepo?.markEnded(callId, Date.now(), 'ended');
+    this.tokens.revokeByCall(callId);
     this.deps.logger.info('call_reservation_terminated', { call_id: callId, reason });
     // 从未连接的预留结束不是"真实通话结束"：宿主按 had_session=false 只收口投影
     if (row.conversation_id) {

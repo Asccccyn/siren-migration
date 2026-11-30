@@ -233,38 +233,27 @@ function runFfmpegPipe(bin: string, input: Buffer, timeoutMs: number, signal?: A
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
+    let stop: { reason: unknown } | undefined;
+    let childError: Error | undefined;
+    const requestStop = (reason: unknown) => {
+      if (stop) return;
+      stop = { reason };
+      clearTimeout(timer);
       child.kill('SIGKILL');
-      reject(new Error('ffmpeg transcode timed out'));
-    }, timeoutMs);
+    };
+    const timer = setTimeout(() => requestStop(new Error('ffmpeg transcode timed out')), timeoutMs);
     timer.unref?.();
-
-    if (signal) {
-      // 调用方取消：终止子进程，转码到此为止
-      signal.addEventListener('abort', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        child.kill('SIGKILL');
-        reject(signal.reason);
-      }, { once: true });
-    }
+    const onAbort = () => requestStop(signal?.reason);
 
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
-    child.once('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
+    child.once('error', (err) => { childError = err; });
     child.once('close', (code) => {
-      if (settled) return;
-      settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      // 发出停止信号后等子进程与管道实际关闭，再确认转码生命周期结束。
+      if (stop) { reject(stop.reason); return; }
+      if (childError) { reject(childError); return; }
       const out = Buffer.concat(stdout);
       if (code === 0 && out.length > 44) {
         resolve(out);
@@ -273,6 +262,8 @@ function runFfmpegPipe(bin: string, input: Buffer, timeoutMs: number, signal?: A
       }
     });
     child.stdin.on('error', () => { /* ignore EPIPE if ffmpeg exits early */ });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     child.stdin.end(input);
   });
 }

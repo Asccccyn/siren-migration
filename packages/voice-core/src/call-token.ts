@@ -32,10 +32,10 @@ export type VerifyTokenResult =
 export class CallTokenStore {
   private readonly tokens = new Map<string, CallTokenPayload>();
 
-  /** onExpire：token 到期被移除时回调它的 call_id——预留的结束由持有方正本承接（写权威 ended） */
+  /** onExpire 返回 false 时保留已失效的 token，供下次清扫重试预留终结。 */
   constructor(
     private readonly ttlSeconds: number,
-    private readonly onExpire?: (callId: string) => void
+    private readonly onExpire?: (callId: string) => boolean
   ) {
     // 定期清扫过期 token，防止泄漏
     const timer = setInterval(() => this.sweep(), 60_000);
@@ -81,7 +81,6 @@ export class CallTokenStore {
   }
 
   private dropExpired(token: string, payload: CallTokenPayload): void {
-    this.tokens.delete(token);
-    this.onExpire?.(payload.callId);
+    if (this.onExpire?.(payload.callId) !== false) this.tokens.delete(token);
   }
 }
