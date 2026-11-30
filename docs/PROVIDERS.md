@@ -43,6 +43,7 @@ python3.12 -m venv ~/Projects/siren-local-eou/venv-0.3.0
   - `piece_end.reason === "eos"` → `completeness: "complete"`；`reason === "frame_limit"` → `completeness: "truncated"`；未收到 `piece_end` 而连接结束 → `completeness: "unconfirmed"`。
   - **真取消**：`AbortSignal` 触发时发送 `cancel` 并等待服务端回执 `cancelled` 后再释放槽位；正常 `done` 立即关闭连接，不附加等待延迟。
 - **声音设计与持久档案**：
+  - `VOICE_DEFAULT_PROFILE` 可指向由声音设计创建的正式档案。设计保存成功后，电话和普通语音条立即按同一 ID 取声。等待设计时，明确指定了默认 ID 的请求会报告档案缺失。原有档案可按 ID 查询。
   - 支持 `GET /v1/voice-profiles`、`POST /v1/voice-profiles/design`、`POST /v1/voice-profiles/:id/rebuild`、`POST /v1/voice-profiles/:id/preview`。
   - 声音设计生成的参考音频写入持久化 `VoiceAssetsRepository` + `ObjectStore`（不放 tmp），音色档案原子写入 `data/voices/<id>.json`（记录 `voice_design_recipe`、`reference_asset_id`、`server_revision`、`model_revision`）。服务端缓存清空后可通过 `/rebuild` 从参考资产恢复。
   - 表达归一化后的 `direction` / `emotion` 映射为中文表达指令透传给本地服务端；动作标签不进入发音正文。

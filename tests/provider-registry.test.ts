@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
 import { MockCoreBridge } from '@siren/core-bridge';
@@ -7,6 +10,7 @@ import {
   assertProductionReadiness,
   packageBidirectionalPcmForBatch,
   assertTtsProfileCompatible,
+  VoiceProfileRegistry,
   VoiceService
 } from '@siren/voice-core';
 import { buildTestVoice, silentLogger, testConfig, testProfiles, TEST_PROFILE, unlimitedScheduler } from './helpers.ts';
@@ -161,6 +165,34 @@ describe('Provider/配置近邻回归', () => {
     expect(config.r2).toEqual({ accountId: 'a', accessKeyId: 'k', secretAccessKey: 's', bucket: 'example-bucket' });
     const bundle = buildProviders(config, silentLogger);
     try { expect(bundle.active.storage).toBe('r2:example-bucket'); } finally { bundle.dispose?.(); }
+  });
+
+  it('指定的默认档案保存成功后才接替旧声线，重启和试做其他档案不改变选择', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'siren-default-voice-'));
+    const config = loadConfig({ VOICE_DEFAULT_PROFILE: 'local_final' });
+    const profiles = new VoiceProfileRegistry({}, config.defaultVoiceProfileId);
+    try {
+      await profiles.loadFromDir(dir);
+      await profiles.persist({ ...TEST_PROFILE, id: 'main' });
+      await profiles.persist({ ...TEST_PROFILE, id: 'a_draft' });
+      expect(profiles.defaultProfileId()).toBe('local_final');
+      const selected = () => profiles.get(undefined, profiles.defaultProfileId()!);
+      expect(selected).toThrow(/voice profile not found: local_final/);
+      const design = { ...TEST_PROFILE, id: 'local_final', provider: 'local' as const, voiceId: 'test-encoded',
+        recipe: { kind: 'design' as const, seed: 42, description: '技术试音', referenceText: '测试', referenceAssetId: 'test-ref', modelRevision: 'test-v1' } };
+      const target = join(dir, 'local_final.json');
+      await mkdir(target); // 模拟文件系统拒绝原子替换，候选不能提前成为正式声音。
+      await expect(profiles.persist(design)).rejects.toThrow();
+      expect(selected).toThrow(/voice profile not found: local_final/);
+      await rm(target, { recursive: true });
+      const versions = await Promise.all([profiles.persist(design), profiles.persist({ ...design, voiceId: 'second' })]);
+      expect(versions.map(p => p.version)).toEqual([1, 2]);
+      expect(selected().voiceId).toBe('second');
+      const reloaded = new VoiceProfileRegistry({}, config.defaultVoiceProfileId);
+      await reloaded.loadFromDir(dir);
+      expect(reloaded.get(undefined, reloaded.defaultProfileId()!)).toEqual(selected());
+      expect(reloaded.has('main')).toBe(true);
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   it('voice profile按本次TTS供应商匹配，支持bidi别名和mock占位', () => {

@@ -2,7 +2,7 @@
  * Voice Profile 加载器：data/voices/*.json 是音色档案来源（空音色可回退环境变量）。
  * 禁止把 Voice ID 写死在业务代码（规范第 8/47 节）。
  */
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ProviderError,
@@ -46,7 +46,9 @@ export class VoiceProfileRegistry {
   /** 档案目录（持久化写回用） */
   private dir: string | null = null;
 
-  constructor(fallbackVoiceIds: Partial<Record<ProviderKind, string>> = {}) {
+  private pendingSave: Promise<void> = Promise.resolve();
+
+  constructor(fallbackVoiceIds: Partial<Record<ProviderKind, string>> = {}, private readonly configuredDefault?: string) {
     this.fallbackVoiceIds = fallbackVoiceIds;
   }
 
@@ -97,7 +99,7 @@ export class VoiceProfileRegistry {
   }
 
   defaultProfileId(): string | undefined {
-    return this.profiles.keys().next().value;
+    return this.configuredDefault ?? this.profiles.keys().next().value;
   }
 
   /** profile.voiceId 为空时回退环境变量音色 */
@@ -110,30 +112,45 @@ export class VoiceProfileRegistry {
    * 档案正本在这里；provider 侧的 voice_id / 编码音色只是可重建的缓存。
    */
   upsert(profile: VoiceProfile): VoiceProfile {
-    const existing = this.profiles.get(profile.id);
-    const next: VoiceProfile = { ...profile, version: (existing?.version ?? profile.version ?? 0) + 1 };
+    const next = this.nextVersion(profile);
     this.profiles.set(next.id, next);
     return next;
   }
 
+  private nextVersion(profile: VoiceProfile): VoiceProfile {
+    const existing = this.profiles.get(profile.id);
+    return { ...profile, version: (existing?.version ?? profile.version ?? 0) + 1 };
+  }
+
   /**
-   * 持久化声音档案到 config/voices/<id>.json（原子写回，重启后可复用）。
+   * 持久化声音档案到 data/voices/<id>.json（原子写回，重启后可复用）。
    * 未通过 loadFromDir 绑定目录时只更新内存注册表。
    */
   async persist(profile: VoiceProfile): Promise<VoiceProfile> {
     const validated = validateProfile(profile);
-    const next = this.upsert(validated);
-    if (this.dir) {
-      if (!/^[A-Za-z0-9_-]{1,64}$/.test(next.id)) {
-        throw new Error(`invalid voice profile id for persistence: ${next.id}`);
-      }
-      await mkdir(this.dir, { recursive: true });
-      const target = join(this.dir, `${next.id}.json`);
-      const tmp = join(this.dir, `.${next.id}.${process.pid}.${Date.now()}.tmp`);
-      await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-      await rename(tmp, target);
+    const dir = this.dir;
+    if (!dir) return this.upsert(validated);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(validated.id)) {
+      throw new Error(`invalid voice profile id for persistence: ${validated.id}`);
     }
-    return next;
+    // 语音条及新通话只有在同版档案原子写回成功后，才可读到新声线。
+    const save = this.pendingSave.then(async () => {
+      const next = this.nextVersion(validated);
+      await mkdir(dir, { recursive: true });
+      const target = join(dir, `${next.id}.json`);
+      const tmp = join(dir, `.${next.id}.${process.pid}.tmp`);
+      try {
+        await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+        await rename(tmp, target);
+      } catch (error) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+        throw error;
+      }
+      this.profiles.set(next.id, next);
+      return next;
+    });
+    this.pendingSave = save.then(() => undefined, () => undefined);
+    return save;
   }
 }
 

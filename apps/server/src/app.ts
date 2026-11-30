@@ -94,7 +94,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
   const profiles = options.profiles ?? new VoiceProfileRegistry({
     volc: config.volc.voiceId,
     elevenlabs: config.elevenlabs.voiceId
-  });
+  }, config.defaultVoiceProfileId);
   if (!options.profiles) {
     const loaded = await profiles.loadFromDir(config.voicesDir);
     for (const warning of loaded.warnings) {

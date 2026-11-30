@@ -27,6 +27,7 @@ export interface SirenConfig {
   fillersDir: string;
   logsDir: string;
   voicesDir: string;
+  defaultVoiceProfileId?: string;
   webDir: string;
 
   providers: {
@@ -230,6 +231,7 @@ export function loadConfig(env: EnvSource = process.env, cwd = process.cwd()): S
     logLevel: (env.SIREN_LOG_LEVEL as SirenConfig['logLevel']) ?? 'info',
     logTranscripts: bool(env, 'LOG_TRANSCRIPTS', false),
 
+    defaultVoiceProfileId: env.VOICE_DEFAULT_PROFILE?.trim() || undefined,
     ...resolvePaths(env, cwd, dataDir),
     ...resolveProviderSections(env),
     ...resolveCoreSection(env),
