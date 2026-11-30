@@ -41,10 +41,11 @@ export const VOLC_FLASH_SUCCESS_STATUS = '20000000';
 export class VolcBatchAsrProvider implements BatchAsrProvider {
   constructor(private readonly config: VolcBatchAsrConfig) {}
 
-  async transcribe(input: BatchAudioInput): Promise<TranscriptResult> {
+  async transcribe(input: BatchAudioInput, signal?: AbortSignal): Promise<TranscriptResult> {
     if (input.audio.length === 0) {
       throw new ProviderError('invalid_audio', 'volc-asr', 'empty audio input');
     }
+    signal?.throwIfAborted();
     const body = JSON.stringify({
       user: { uid: 'siren' },
       audio: {
@@ -74,7 +75,9 @@ export class VolcBatchAsrProvider implements BatchAsrProvider {
         'X-Api-Sequence': '-1'
       },
       body,
-      signal: AbortSignal.timeout(this.config.timeoutMs)
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs)])
+        : AbortSignal.timeout(this.config.timeoutMs)
     });
     if (!response.ok) {
       throw new ProviderError('asr_failed', 'volc-asr', `asr http ${response.status}`);

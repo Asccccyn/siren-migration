@@ -91,15 +91,16 @@ export class TencentBatchAsrProvider implements BatchAsrProvider {
     this.doFetch = config.fetchImpl ?? fetch;
   }
 
-  async transcribe(input: BatchAudioInput): Promise<TranscriptResult> {
+  async transcribe(input: BatchAudioInput, signal?: AbortSignal): Promise<TranscriptResult> {
     if (input.audio.length === 0) {
       throw new ProviderError('invalid_audio', 'tencent-asr', 'empty audio input');
     }
+    signal?.throwIfAborted();
     const normalized = normalizeTencentVoiceFormat(input.format);
     let payloadAudio = input.audio;
     const voiceFormat = normalized.voiceFormat;
     if (normalized.needsTranscode) {
-      payloadAudio = await transcodeToWav16k(input.audio, this.config.ffmpegPath, Math.min(this.config.timeoutMs, 15000));
+      payloadAudio = await transcodeToWav16k(input.audio, this.config.ffmpegPath, Math.min(this.config.timeoutMs, 15000), signal);
     }
 
     const signed = buildFlashSignedRequest({
@@ -121,9 +122,12 @@ export class TencentBatchAsrProvider implements BatchAsrProvider {
           'Content-Type': 'application/octet-stream'
         },
         body: new Uint8Array(payloadAudio),
-        signal: AbortSignal.timeout(this.config.timeoutMs)
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(this.config.timeoutMs)])
+          : AbortSignal.timeout(this.config.timeoutMs)
       });
     } catch (error) {
+      signal?.throwIfAborted();
       const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
       throw new ProviderError(
         isTimeout ? 'provider_timeout' : 'provider_unavailable',
@@ -138,6 +142,7 @@ export class TencentBatchAsrProvider implements BatchAsrProvider {
     }
 
     const payload = (await response.json().catch(() => null)) as TencentFlashResponse | null;
+    signal?.throwIfAborted();
     if (!payload || typeof payload !== 'object') {
       throw new ProviderError('asr_failed', 'tencent-asr', 'tencent flash asr returned malformed JSON');
     }
@@ -203,13 +208,14 @@ export class TencentBatchAsrProvider implements BatchAsrProvider {
   }
 }
 
-async function transcodeToWav16k(audio: Buffer, ffmpegPath: string | undefined, timeoutMs: number): Promise<Buffer> {
+async function transcodeToWav16k(audio: Buffer, ffmpegPath: string | undefined, timeoutMs: number, signal?: AbortSignal): Promise<Buffer> {
   const candidates = ffmpegPath ? [ffmpegPath] : ['ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
   let lastError: unknown;
   for (const bin of candidates) {
     try {
-      return await runFfmpegPipe(bin, audio, timeoutMs);
+      return await runFfmpegPipe(bin, audio, timeoutMs, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
         lastError = error;
         continue;
@@ -220,7 +226,7 @@ async function transcodeToWav16k(audio: Buffer, ffmpegPath: string | undefined, 
   throw new ProviderError('invalid_audio', 'tencent-asr', 'ffmpeg not available to transcode audio for tencent flash asr', lastError);
 }
 
-function runFfmpegPipe(bin: string, input: Buffer, timeoutMs: number): Promise<Buffer> {
+function runFfmpegPipe(bin: string, input: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const child = spawn(bin, ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-ar', '16000', '-ac', '1', '-f', 'wav', 'pipe:1'], {
       stdio: ['pipe', 'pipe', 'pipe']
@@ -235,6 +241,17 @@ function runFfmpegPipe(bin: string, input: Buffer, timeoutMs: number): Promise<B
       reject(new Error('ffmpeg transcode timed out'));
     }, timeoutMs);
     timer.unref?.();
+
+    if (signal) {
+      // 调用方取消：终止子进程，转码到此为止
+      signal.addEventListener('abort', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.kill('SIGKILL');
+        reject(signal.reason);
+      }, { once: true });
+    }
 
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));

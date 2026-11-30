@@ -15,6 +15,8 @@ export interface UserVoiceInput {
   voiceProfileId?: string;
   /** 是否把用户原始录音与 transcript 入库为 user 方向资产 */
   store?: boolean;
+  /** 调用方取消（REST 客户端断开） */
+  signal?: AbortSignal;
 }
 
 export interface UserVoiceOutput {
@@ -35,7 +37,7 @@ export class AsyncVoicePipeline {
       audio: input.audio,
       format: input.format,
       language: input.language
-    });
+    }, input.signal);
     return { transcript };
   }
 

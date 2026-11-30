@@ -32,7 +32,11 @@ export type VerifyTokenResult =
 export class CallTokenStore {
   private readonly tokens = new Map<string, CallTokenPayload>();
 
-  constructor(private readonly ttlSeconds: number) {
+  /** onExpire：token 到期被移除时回调它的 call_id——预留的结束由持有方正本承接（写权威 ended） */
+  constructor(
+    private readonly ttlSeconds: number,
+    private readonly onExpire?: (callId: string) => void
+  ) {
     // 定期清扫过期 token，防止泄漏
     const timer = setInterval(() => this.sweep(), 60_000);
     timer.unref?.();
@@ -55,7 +59,7 @@ export class CallTokenStore {
     const payload = this.tokens.get(token);
     if (!payload) return { ok: false, reason: 'unknown_token' };
     if (payload.expiresAtMs < Date.now()) {
-      this.tokens.delete(token);
+      this.dropExpired(token, payload);
       return { ok: false, reason: 'expired' };
     }
     if (payload.callId !== callId) return { ok: false, reason: 'call_mismatch' };
@@ -72,7 +76,12 @@ export class CallTokenStore {
   private sweep(): void {
     const now = Date.now();
     for (const [token, payload] of this.tokens) {
-      if (payload.expiresAtMs < now) this.tokens.delete(token);
+      if (payload.expiresAtMs < now) this.dropExpired(token, payload);
     }
+  }
+
+  private dropExpired(token: string, payload: CallTokenPayload): void {
+    this.tokens.delete(token);
+    this.onExpire?.(payload.callId);
   }
 }

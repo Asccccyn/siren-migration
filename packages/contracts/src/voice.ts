@@ -243,7 +243,8 @@ export interface TranscriptResult {
 }
 
 export interface BatchAsrProvider {
-  transcribe(input: BatchAudioInput): Promise<TranscriptResult>;
+  /** signal：调用方取消（REST 客户端断开）——已取消则不发起识别，在途的转码与供应商请求立即中止 */
+  transcribe(input: BatchAudioInput, signal?: AbortSignal): Promise<TranscriptResult>;
 }
 
 export interface StreamAsrOptions {

@@ -57,7 +57,8 @@ export class MockAsrProvider implements AsrProvider {
     };
   }
 
-  transcribe(input: BatchAudioInput): Promise<TranscriptResult> {
+  transcribe(input: BatchAudioInput, signal?: AbortSignal): Promise<TranscriptResult> {
+    signal?.throwIfAborted();
     this.calls.transcribeCount++;
     if (this.script.failEnd) {
       return Promise.reject(new ProviderError('asr_failed', 'mock-asr', 'mock asr failure'));

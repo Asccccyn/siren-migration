@@ -130,7 +130,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     const batch = getTencentBatch();
     asrEngineModel = config.tencent.engineModelType;
     asr = {
-      transcribe: (input) => batch.transcribe(input),
+      transcribe: (input, signal) => batch.transcribe(input, signal),
       createStream: (options, handlers) => stream.createStream(options, handlers)
     };
   } else {
@@ -442,7 +442,7 @@ function compositeVolcAsr(config: SirenConfig): AsrProvider {
     sampleRate: 16000,
     connectTimeoutMs: 5000
   });
-  return { transcribe: (input) => batch.transcribe(input), createStream: (options, handlers) => stream.createStream(options, handlers) };
+  return { transcribe: (input, signal) => batch.transcribe(input, signal), createStream: (options, handlers) => stream.createStream(options, handlers) };
 }
 
 function assertMockAllowed(isProd: boolean, what: string): void {

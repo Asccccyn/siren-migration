@@ -113,14 +113,13 @@ export class CallCenter {
   private readonly tokens: CallTokenStore;
   private readonly sessions = new Map<string, CallSession>();
   private readonly retiring = new Map<string, Promise<void>>();
-  /** 本进程内已收口的通话（重复挂断幂等用；无会话库时也能回答"已结束"） */
-  private readonly endedCalls = new Set<string>();
   private stopping = false;
   /** P1-1：会话装配的唯一 Realtime Provider 出口（当前为 cascade 组合） */
   readonly voice: RealtimeVoiceProvider;
 
   constructor(private readonly deps: CallCenterDeps) {
-    this.tokens = new CallTokenStore(deps.config.callTokenTtlS);
+    // token 到期（周期清扫或握手时发现过期）= 预留结束：与取消预留同一条路，由正本写权威 ended
+    this.tokens = new CallTokenStore(deps.config.callTokenTtlS, (callId) => this.terminateReservation(callId));
     this.voice = new CascadeRealtimeProvider({
       name: `cascade(${deps.asrName ?? 'asr'}+${deps.ttsName ?? 'tts'})`,
       asr: deps.realtimeAsr,
@@ -249,7 +248,6 @@ export class CallCenter {
       close: params.close,
       onDestroyed: (destroyed) => {
         this.sessions.delete(destroyed.callId);
-        this.endedCalls.add(destroyed.callId);
         this.tokens.revokeByCall(destroyed.callId);
         this.deps.ttsScheduler.setActiveCalls(this.sessions.size);
         const settled = destroyed.settled();
@@ -276,15 +274,15 @@ export class CallCenter {
       session.destroy(reason, { code: 1000, reason: 'user hangup' });
       return 'ended';
     }
-    if (this.sessions.has(callId) || this.endedCalls.has(callId)) return 'ended'; // 收尾中/已收口：重复挂断幂等
-    // 已结束的通话：重复挂断仍是"已结束"，不是"不存在"
+    if (this.retiring.has(callId)) return 'ended'; // 收尾中：重复挂断幂等
+    // 已结束的通话由持久终态回答：重复挂断仍是"已结束"，不是"不存在"
     const row = this.deps.sessionsRepo?.findById(callId);
     if (row && row.status !== 'active') return 'ended';
     return this.terminateReservation(callId, reason) === 'not_found' ? 'not_found' : 'ended';
   }
 
-  /** P3（四仓审计 20261106，V03）：终止预留——准备期挂断（已建 call 但尚未连 WS、
-   *  无 CallSession，只有 token 预留与 active 行）也由正本承接：撤握手资格、写权威 ended。
+  /** P3（四仓审计 20261106，V03）：结束预留——准备期挂断（已建 call 但尚未连 WS、无 CallSession，
+   *  只有 token 预留与 active 行）与 token 到期都由正本承接：撤握手资格、写权威 ended。
    *  迟到握手因 token 已撤被拒（4001），不复活已终止的预约。已建会话的结束走 CallSession。 */
   terminateReservation(callId: string, reason = 'reservation_terminated'): 'terminated' | 'session_active' | 'not_found' {
     if (this.sessions.has(callId)) return 'session_active';
@@ -292,7 +290,6 @@ export class CallCenter {
     if (!row || row.status !== 'active') return 'not_found';
     this.tokens.revokeByCall(callId);
     this.deps.sessionsRepo?.markEnded(callId, Date.now(), 'ended');
-    this.endedCalls.add(callId);
     this.deps.logger.info('call_reservation_terminated', { call_id: callId, reason });
     // 从未连接的预留结束不是"真实通话结束"：宿主按 had_session=false 只收口投影
     if (row.conversation_id) {

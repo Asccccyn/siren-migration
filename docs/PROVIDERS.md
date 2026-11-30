@@ -3,7 +3,7 @@
 所有 Provider 通过 `@siren/contracts` 的接口隔离，业务层不感知供应商：
 
 ```ts
-interface AsrProvider { transcribe(input): Promise<TranscriptResult>; createStream(options, handlers): Promise<AsrStream> }
+interface AsrProvider { transcribe(input, signal?): Promise<TranscriptResult>; createStream(options, handlers): Promise<AsrStream> }
 interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; synthesizeStream(request, signal?): AsyncIterable<PcmChunk> }
 ```
 
@@ -86,3 +86,5 @@ Breeze 朗读台词支持原生 `(chuckles)` 和 `(laughs)`。有明确笑意指
 ## 取消与统一调度
 
 批量 TTS、流式 TTS、声音设计、试音均统一经过 `TtsScheduler` 并接收 `AbortSignal`；排队等待期限（`TTS_QUEUE_TIMEOUT_MS`）与推理执行期限（`TTS_RUN_TIMEOUT_MS`）分别计量。排队取消立即落定，运行中取消等待前驱真正释放槽位后再放行后续任务。
+
+批量 ASR（`transcribe` 的 `signal`）是调用方取消：语音条转写的客户端断开经 `VoiceService` 直达 provider，在途的转码与供应商请求立即中止，迟到的结果不写回。供应商已受理的远端计算是否停止不在本服务控制范围。

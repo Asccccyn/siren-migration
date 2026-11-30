@@ -131,7 +131,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     config,
     logger,
     // 录音转写走显式配置的批量 provider（不隐式回落到别的 provider）
-    asr: { transcribe: (input) => providers.asrBatch.transcribe(input), createStream: (options, handlers) => providers.asr.createStream(options, handlers) },
+    asr: { transcribe: (input, signal) => providers.asrBatch.transcribe(input, signal), createStream: (options, handlers) => providers.asr.createStream(options, handlers) },
     asyncTts: providers.asyncTts,
     // 语音条与通话片段共用同一份推理容量（本地 provider 一个全局槽）
     ttsScheduler: providers.ttsScheduler,

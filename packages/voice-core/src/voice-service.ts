@@ -102,9 +102,12 @@ export class VoiceService {
 
   // -------------------------------------------------------------------------
 
-  async transcribe(input: BatchAudioInput): Promise<TranscriptResult> {
+  /** signal：调用方取消（REST 客户端断开）直达 provider；已取消的任务不进入 provider，迟到的结果不写回。 */
+  async transcribe(input: BatchAudioInput, signal?: AbortSignal): Promise<TranscriptResult> {
+    signal?.throwIfAborted();
     const started = Date.now();
-    const result = await this.deps.asr.transcribe(input);
+    const result = await this.deps.asr.transcribe(input, signal);
+    signal?.throwIfAborted();
     this.deps.logger.info('asr_batch_completed', {
       duration_ms: Date.now() - started,
       audio_bytes: input.audio.length,
@@ -321,6 +324,7 @@ export class VoiceService {
     conversationId?: string;
     messageId?: string;
     voiceProfileId?: string;
+    signal?: AbortSignal;
   }): Promise<{ transcript: TranscriptResult; asset: VoiceAssetWithUrl }> {
     if (input.messageId) {
       const existing = this.deps.assetsRepo.findByMessageId(input.messageId);
@@ -353,12 +357,13 @@ export class VoiceService {
     conversationId?: string;
     messageId?: string;
     voiceProfileId?: string;
+    signal?: AbortSignal;
   }): Promise<{ transcript: TranscriptResult; asset: VoiceAssetWithUrl }> {
     const transcript = await this.transcribe({
       audio: input.audio,
       format: input.format,
       language: input.language
-    });
+    }, input.signal);
     const profile = this.resolveProfile(input.voiceProfileId);
     const assetId = randomUUID();
     const messageId = input.messageId ?? assetId;

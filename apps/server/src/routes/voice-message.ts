@@ -57,6 +57,13 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
     let partMimeType = 'application/octet-stream';
     const fields: Record<string, string> = {};
     let saved = false;
+    // 客户端断开=取消转写：响应在写完前关闭才算断开（正常结束同样触发 close，但 writableEnded 已真）。
+    // 不监听 request close——请求体读完也会触发，不能据此停止识别。
+    const cancel = new AbortController();
+    const onClose = (): void => {
+      if (!reply.raw.writableEnded) cancel.abort();
+    };
+    reply.raw.on('close', onClose);
     // P7（四仓审计 20261106）：最外层 finally 覆盖**全部**出口——解析早退（多文件 400、
     // 解析异常 413/400、缺文件 400）与 ASR 各出口统一清理落盘临时文件；removeTmpFile
     // 幂等（force+catch），与内层 finally 双删无害。不依赖两小时启动清残兜底请求收尾。
@@ -105,7 +112,9 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
     }
 
     try {
-      const buffer = await readFile(tmpPath);
+      const buffer = await readFile(tmpPath, { signal: cancel.signal });
+      // 读入内存后落盘副本即无用途：立即回收，不随识别在途占盘
+      await removeTmpFile(tmpPath);
       if (buffer.length === 0) {
         await reply.code(400).send({ error: 'empty_audio' });
         return;
@@ -119,7 +128,8 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
         conversationId: fields.conversation_id || undefined,
         messageId: fields.message_id || undefined,
         voiceProfileId: fields.voice_profile || undefined,
-        store: fields.store === 'true'
+        store: fields.store === 'true',
+        signal: cancel.signal
       });
       await reply.send({
         text: output.transcript.text,
@@ -129,6 +139,11 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
       });
     } catch (error) {
       if (error instanceof FieldDecryptionError) throw error;
+      if (cancel.signal.aborted) {
+        logger.info('transcribe_client_closed', {});
+        await reply.code(499).send({ error: 'client_closed' }); // 连接已断，仅为结束 Fastify 回复
+        return;
+      }
       if (error instanceof ProviderError && error.provider === 'disabled') {
         await reply.code(503).send({ error: 'asr_unavailable', message: error.message });
         return;
@@ -146,6 +161,7 @@ export function registerVoiceMessageRoutes(app: FastifyInstance, deps: VoiceMess
     }
     } finally {
       if (tmpPath) await removeTmpFile(tmpPath);
+      reply.raw.off('close', onClose);
     }
   });
 
