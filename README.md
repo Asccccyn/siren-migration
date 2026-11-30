@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-30（上海 23:26 生产核验）Siren 已切到 `joint-20261130-0a53de4`，与 est Host `joint-20261130-26ceaea9` 配套。丢弃语音草稿会取消在途文件转写，重复挂断按已保存的通话终态应答，过期预留会收口。正式健康接口返回两路腾讯 `16k_zh`、两路本地 TTS、Breeze 和本地交棒模型均就绪。Siren 档案接口和 est 代理均返回默认 `zjm_v2`「char·第二版」，档案可继续设计和试听。部署沿用原语音资产和凭据，Breeze 与 LiveKit 服务保持运行。发布版本构建、类型检查通过，隔离回归 464 项通过、2 项外部集成跳过。此批未用真实录音调用付费识别。切前备份位于 `~/Backups/est-stars-voice-20261130-v5UpX0/`。
+
 - 2026-11-30（上海 21:39 生产核验）仅更新 Siren 的识别配置，发布目录 `tencent-asr-20261130-2d8d4e0`。电话实时听写、普通语音条转写均已选用腾讯 `16k_zh`。腾讯云的只读账号接口验证了签名及 AppID 的归属。线上独立读回两路 `tencent`，Breeze 就绪，默认声线为 `zjm_v2`「char·第二版」，本地 LiveKit `v1.1-mini` 语义交棒端点（`127.0.0.1:8795`，LaunchAgent `com.charstarearth.siren-local-eou`）处于 `handoff: { mode: "local", ready: true }`，声纹门禁 `OIDO_SPEAKER_VERIFY_ENABLED=false`（待 oído 录入本人声纹后开启）。两路协议用本地替身复验，未上传录音做云端识别。est 和许愿星进程未重启。切换前 Siren 数据库备份 `~/Backups/siren-tencent-asr-20261130-053814/` 通过 `quick_check`。
 
 - 2026-11-30（上海 21:04 生产核验）已单独发布 Siren `breeze-20261130-2d8d4e0`。实时和文件识别均为 `disabled`，等待配置腾讯。Breeze 就绪，普通语音条和通话输出均为 `local`。已用正式接口将 `zjm_v2`「char·第二版」保存为默认，并从磁盘重新加载核对。8.72 秒参考音频校验一致。est、许愿星及本机模型进程沿用原实例。切换前 Siren 数据库备份通过 `quick_check`，位于 `~/Backups/siren-asr-off-v2-20261130-050353/`。[选路与档案接口](docs/PROVIDERS.md)
