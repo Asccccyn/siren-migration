@@ -76,7 +76,8 @@ const TEMPORAL_WAIT_TAIL_RE = /^(还|就|要|得|会|去|来|再|给|跟|和|把
 const WAIT_CONTINUE_RE = /^(啊|呀|哦|哈|吧|呢|嘛|哈|喔|噢|啦|先|让我|我想(一)?想|我理(一)?理|我缓(一)?缓|我消化|我查|我看下|我看一下|我找一下|我确认|别说|先别|稍等)*$/;
 
 /** 本人明确要求等待：第一人称、针对当前对话的等待/暂停意图 */
-const WAIT_TOKEN_RE = /(等一?下|等下|等等|稍等|等会儿|等一会|让我想(一)?想|我想(一)?想|让我理(一)?理|先别(说|急|接话|说话|出声|打断)|别接话|你先别说|让我缓(一)?缓|让我消化(一)?下)/;
+const DIRECT_WAIT_PREFIX_RE = /^(?:char|char)?(?:请|麻烦|拜托|我(?:想|希望|需要|要))?(?:你)?(?:请|先|再|稍微|稍稍|能不能|可不可以|要)?$/u;
+const WAIT_TOKEN_RE = /(等我(?:一下|一会儿?|想想|想一下|说完|讲完)?(?=[啊呀吧哦嘛哈]*$)|等一?下|等下|等等|稍等|等会儿|等一会|让我想(一)?想|我想(一)?想|让我理(一)?理|先别(说|急|接话|说话|出声|打断)|别接话|你先别说|让我缓(一)?缓|让我消化(一)?下)/;
 /** 明确要求停播（C05：降音模式升级为真实 floor:pause 的唯一合法触发，排除否定/转述/时间副词） */
 const PAUSE_TOKEN_RE = /(停一?下|暂停(一?下)?|先别(说|急|讲|播)|别说了|先停(一?下)?|停住|等一?下|等下|等等|稍等)/;
 
@@ -131,6 +132,7 @@ function matchDirectCommandToken(trimmed: string, tokenRe: RegExp): boolean {
   const prefix = clause.slice(0, match.index);
   const suffix = clause.slice(match.index + token.length).trim();
   if (NEGATION_PREFIX_RE.test(prefix)) return false;
+  if (token.startsWith('等我') && !DIRECT_WAIT_PREFIX_RE.test(prefix)) return false;
   if (isQuotedOrThirdPerson(trimmed, clause)) return false;
   // 「等一下/等下/等等/等会儿/等一会/稍等」后接实义动作时是时间副词（如「我等一下要出门」），不是等待/暂停指令
   if (/^(等一?下|等下|等等|等会儿|等一会|稍等)$/.test(token) && suffix.length > 0) {

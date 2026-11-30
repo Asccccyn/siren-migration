@@ -14,12 +14,15 @@ import type { AsrStreamHandlers, InputState, StreamAsrOptions, StreamAsrProvider
 import { errorFields, type Logger } from '@siren/telemetry';
 import { AsrPrebufferOverflowError, PrebufferedAsrSession } from './asr-prebuffer.ts';
 import type { CaptureGuard } from './capture-guard.ts';
+import { SpeakerAdmission } from './speaker-admission.ts';
+import type { SpeakerVerifier } from './oido-speaker-verifier.ts';
+import { detectExplicitWait } from './handoff-controller.ts';
 import { PauseEvidence } from './pause-evidence.ts';
 import type { EndpointJudgeContext, EndpointJudgeInput, EndpointVerdict, HandoffController } from './handoff-controller.ts';
 import { PositionedAudio } from './positioned-audio.ts';
 import { TranscriptDraft } from './transcript-draft.ts';
 
-export type InputCancelReason = 'no_speech' | 'muted_empty' | 'call_ended' | 'capture_lost';
+export type InputCancelReason = 'no_speech' | 'muted_empty' | 'call_ended' | 'capture_lost' | 'bystander_speech' | 'speaker_unverified' | 'speaker_no_enrollment';
 export type InputFailCode = 'asr_failed' | 'asr_timeout' | 'audio_budget_exceeded' | 'input_unavailable';
 
 export type InputOutcome =
@@ -30,7 +33,7 @@ export type InputOutcome =
       text: string;
       degraded: boolean;
       degradedReason?: string;
-      /** 该回合的完整上行音频（含起声引导音），供原声留档 */
+      /** 该回合采纳的原声；开启归属核验时只含通过的采样区间。 */
       pcm: Buffer[];
       audioFromPos: number;
       endPos: number;
@@ -48,12 +51,8 @@ export interface InputTurnHooks {
   onVoiceOff?(): void;
   /** 复审 D03：在声纹核验未决期间她重新起声续说，通知协调器中止旧核验并继续同一回合 */
   onVerifyRevoked?(): void;
-  /** C12：早窗已确认本人后再次出现有声，是否先进入有界核验而不直接清零本人静音时钟 */
-  shouldDeferResumeVerification?(): boolean;
-  /** C12：进入有界核验的新有声起点 */
-  onProvisionalResume?(startPos: number): void;
-  /** C12：有界核验中的新有声段已转无声（如短续说），可立即核验该区间 */
-  onProvisionalResumeEnded?(startPos: number, endPos: number): void;
+  verifySpeaker?: SpeakerVerifier;
+  onBystander?(): void;
   /** C06：提供当前对话上下文给语义端点控制器 */
   getHandoffContext?(): EndpointJudgeContext | undefined;
   onState(state: InputState, reason?: string): void;
@@ -65,6 +64,7 @@ interface StreamSlot {
   session: PrebufferedAsrSession;
   fromPos: number;
   fedToPos: number;
+  fedBytes: number;
   state: 'open' | 'ending' | 'ended' | 'failed' | 'cancelled';
   endPromise: Promise<void> | null;
   error: unknown;
@@ -94,17 +94,13 @@ export class InputTurn {
   private streamBoundaryPos: number;
   private everVoiced = false;
   private voiced = true;
+  private captureVoiced = true;
   /** 当前这段无声的起点（采样位置） */
   private unvoicedFromPos: number | null = null;
   /** C11：本回合最后一次起声/有声的采样位置，用于交叉回执期间防止重复起声 */
   private lastVoicedStartPos = 0;
-  /** C12：早窗已认过本人后新起声的暂存区（有界核验期间暂缓交棒，非本人则回退原静音时钟） */
-  private provisionalResume: { startPos: number; priorUnvoicedFromPos: number; endedPos: number | null; newStream: StreamSlot | null } | null = null;
-  /** C12：当前持续声已核验为非本人背景，在其转无声前不重置本人静音时钟 */
-  private ignoredBgActive = false;
-  private readonly rejectedRanges: Array<{ from: number; to: number }> = [];
-  /** C12：已确认本人的有效音频截止位置（剔除末尾被拒的背景测试音） */
-  private ownerAudioCutoffPos: number | null = null;
+  private readonly speaker: SpeakerAdmission | null;
+  private muteCutoff: number | null = null;
   /** C06：异步语义端点判定缓存与取消句柄 */
   private readonly predictions: PauseEvidence;
   private firstSpeechPos = 0;
@@ -127,6 +123,14 @@ export class InputTurn {
     }
   ) {
     this.predictions = new PauseEvidence(work => deps.hooks.own?.(work));
+    this.speaker = deps.hooks.verifySpeaker ? new SpeakerAdmission(
+      deps.params.sampleRate, deps.hooks.verifySpeaker,
+      (from, to) => {
+        const slice = this.audio.sliceRange(from, to);
+        return slice.missingSamples || !slice.audio.length ? [] : [slice.audio];
+      },
+      bystander => this.onSpeakerProgress(bystander), work => deps.hooks.own?.(work)
+    ) : null;
     this.inputId = deps.inputId;
     this.log = deps.logger.child({ component: 'input-turn', call_id: deps.callId, input_id: deps.inputId });
     this.audioFromPos = 0;
@@ -157,67 +161,48 @@ export class InputTurn {
     return this.audio.endPosition ?? this.deps.guard.position;
   }
 
-  get provisionalResumeInfo(): { startPos: number; priorUnvoicedFromPos: number; endedPos: number | null } | null {
-    return this.provisionalResume;
-  }
+  get hasOwnerEvidence(): boolean { return this.speaker?.hasOwner ?? false; }
+  get omittedUnverifiedAudio(): boolean { return this.speaker?.omittedUnverified ?? false; }
 
-  /** D03：随时读取当前已采到的原声快照，供早核验、采集换代与挂断留档 */
+  /** Interrupted capture retains pending audio as an interrupted asset. A committed
+   * voice attachment uses only the exact adopted intervals in collectPcm(). */
   snapshotPcm(): Buffer[] {
-    return this.collectPcm();
+    if (!this.speaker) return this.collectPcm();
+    const through = Math.max(this.audioFromPos, this.speaker.through);
+    const pending = this.audio.sliceFrom(through).audio;
+    return [...this.acceptedAudio(this.audioFromPos, through), ...(pending.length ? [pending] : [])];
   }
 
-  /** C12：只截取指定采样范围的音频（用于独立核验新增声音区间） */
-  slicePcmRange(fromPos: number, toPos?: number): Buffer[] {
-    const end = toPos ?? this.audio.endPosition ?? this.deps.guard.position;
-    const slice = this.audio.sliceRange(fromPos, end);
-    return slice.audio.length > 0 ? [slice.audio] : [];
-  }
-
-  /** C12：新增区间经 O 核验为本人，正式接纳续说并恢复正常时钟 */
-  acceptProvisionalResume(): void {
-    const pending = this.provisionalResume;
-    if (!pending || this.state === 'done') return;
-    this.provisionalResume = null;
-    this.ignoredBgActive = false;
-    this.ownerAudioCutoffPos = null;
-    const position = this.currentAudioPosition;
-    if (this.current?.state === 'open') this.feedVerifiedTo(this.current, position);
-    else this.resumeStream(pending.startPos, Date.now());
-    if (pending.endedPos !== null) {
-      this.voiced = false;
-      this.unvoicedFromPos = pending.endedPos;
-      this.deps.hooks.onVoiceOff?.();
-      if (this.state === 'open') this.evaluateHandoff();
-    } else {
-      this.voiced = true;
-      this.unvoicedFromPos = null;
-      if (this.state === 'open') this.deps.hooks.onState('speech');
+  private onSpeakerProgress(bystander: boolean): void {
+    const gate = this.speaker;
+    if (!gate || this.state === 'done') return;
+    if (bystander) this.deps.hooks.onBystander?.();
+    if (this.current?.state === 'open') this.feedVerifiedTo(this.current, gate.through);
+    else if (!this.current && this.state !== 'verifying' && (gate.ownerEnd ?? 0) > this.streamBoundaryPos) {
+      // Identity can change without another browser VAD edge after an idle ASR roll.
+      this.resumeStream(this.streamBoundaryPos, Date.now());
     }
+    if (!gate.hasOwner && !gate.waiting && this.state === 'open') {
+      this.cancel(gate.rejectionReason);
+      return;
+    }
+    this.syncSpeakerClock();
+    if (this.state === 'open' && this.muteCutoff === null) this.evaluateHandoff();
   }
 
-  /** C12：新增区间经 O 核验非本人（背景/旁人），回退到上一次有效本人静音边界继续交棒 */
-  rejectProvisionalResume(): void {
-    const pending = this.provisionalResume;
-    if (!pending || this.state === 'done') return;
-    this.provisionalResume = null;
-    if (pending.newStream) {
-      pending.newStream.state = 'cancelled';
-      pending.newStream.session.abort();
-      this.draft.dropStream(pending.newStream.index);
-      if (this.current === pending.newStream) this.current = null;
-    }
-    this.unvoicedFromPos = pending.priorUnvoicedFromPos;
-    this.ownerAudioCutoffPos ??= pending.startPos;
-    this.rejectedRanges.push({ from: pending.startPos, to: pending.endedPos ?? this.currentAudioPosition });
-    this.ignoredBgActive = pending.endedPos === null;
-    this.voiced = false;
-    if (this.state === 'open') this.evaluateHandoff();
+  private syncSpeakerClock(): void {
+    if (!this.speaker?.hasOwner) return;
+    const silence = this.speaker.ownerSpeaking ? null : this.speaker.ownerEnd;
+    if (silence !== null && silence !== this.unvoicedFromPos) this.deps.hooks.onVoiceOff?.();
+    this.voiced = silence === null;
+    this.unvoicedFromPos = silence;
   }
 
   /** 协调器越过声纹/归属不可撤销点后正式封口本回合 */
   completeCommit(): boolean {
     if (this.state !== 'verifying') return false;
     this.state = 'done';
+    this.speaker?.stop();
     this.deps.hooks.onState('committed');
     return true;
   }
@@ -262,7 +247,9 @@ export class InputTurn {
       this.log.warn('capture_preroll_missed', { input_id: this.inputId, missing_samples: slice.missingSamples });
     }
     if (slice.audio.length > 0) this.audio.append(slice.audio, slice.actualFromPos);
-    this.openStream(slice.actualFromPos, slice.audio, slice.toPos, now);
+    this.openStream(slice.actualFromPos, this.speaker ? null : slice.audio, this.speaker ? slice.actualFromPos : slice.toPos, now);
+    this.speaker?.begin(slice.actualFromPos);
+    this.speaker?.observe(slice.toPos);
     this.deps.hooks.onState('speech');
   }
 
@@ -274,21 +261,13 @@ export class InputTurn {
       return false;
     }
     this.audio.append(pcm, range.fromPos);
-    if (this.ignoredBgActive) {
-      this.rejectedRanges[this.rejectedRanges.length - 1]!.to = range.toPos;
-    } else if (!this.provisionalResume && this.current?.state === 'open') {
-      const slot = this.current;
-      // E sends PCM before its matching VAD edge. In a verified speaker's pause, keep
-      // the newest frame until the next frame or voice edge resolves its ownership.
-      const guardedPause = !this.voiced && this.deps.hooks.shouldDeferResumeVerification?.();
-      if (!guardedPause && slot.fedToPos === range.fromPos) {
-        slot.session.feed(pcm);
-        slot.fedToPos = range.toPos;
-      } else {
-        this.feedVerifiedTo(slot, guardedPause ? range.fromPos : range.toPos);
-      }
-      this.considerRoll();
+    if (this.speaker) this.speaker.observe(range.toPos);
+    else if (this.current?.state === 'open') {
+      this.current.session.feed(pcm);
+      this.current.fedToPos = range.toPos;
+      this.current.fedBytes += pcm.length;
     }
+    this.considerRoll();
     if (this.state === 'open') this.evaluateHandoff();
     return true;
   }
@@ -296,6 +275,7 @@ export class InputTurn {
   /** 客户端 VAD 的有声/无声转换。voiced=true 时 pos 是这段有声的起点 */
   onVoice(voiced: boolean, pos: number, now: number): void {
     if (this.state === 'done') return;
+    this.captureVoiced = voiced;
     if (voiced) {
       this.predictions.invalidate();
       this.everVoiced = true;
@@ -305,57 +285,21 @@ export class InputTurn {
         this.revokeFinalize();
         if (wasVerifying) this.deps.hooks.onVerifyRevoked?.();
       }
-      // C12：早窗已确认本人后，在静音期间再次出现声音不立即清零本人静音时钟；
-      // 先在有界核验区间暂缓交棒，由协调器独立核验该新区间。
-      if (
-        this.state === 'open' &&
-        !this.voiced &&
-        this.unvoicedFromPos !== null &&
-        this.provisionalResume === null &&
-        this.deps.hooks.shouldDeferResumeVerification?.()
-      ) {
-        this.provisionalResume = {
-          startPos: pos,
-          priorUnvoicedFromPos: this.unvoicedFromPos,
-          endedPos: null,
-          newStream: null
-        };
-        this.ignoredBgActive = false;
+      this.muteCutoff = null;
+      if (this.speaker) {
+        this.speaker.begin(pos);
+        this.speaker.observe(this.currentAudioPosition);
+      } else {
         this.voiced = true;
-        if (this.current?.state !== 'open') {
-          // Open the transport immediately after a rolled/finalizing stream, but hold
-          // all audio until the new interval is confirmed. A rejected empty stream is retired.
-          const from = Math.max(this.streamBoundaryPos, pos - this.samplesFor(this.deps.params.onsetLeadInMs));
-          this.openStream(from, null, from, now);
-          this.provisionalResume.newStream = this.current;
-        }
-        this.deps.hooks.onProvisionalResume?.(pos);
-        return;
+        this.unvoicedFromPos = null;
       }
-      this.voiced = true;
-      this.ignoredBgActive = false;
-      this.provisionalResume = null;
-      this.ownerAudioCutoffPos = null;
-      this.unvoicedFromPos = null;
       if (this.state === 'open' && this.current?.state !== 'open') this.resumeStream(pos, now);
       if (this.state === 'open') this.deps.hooks.onState('speech');
       return;
     }
-    if (this.ignoredBgActive) {
-      // 已被拒的持续背景音结束：保持原有效本人静音边界不变
-      const rejected = this.rejectedRanges[this.rejectedRanges.length - 1]!;
-      rejected.to = Math.max(rejected.from, pos);
-      this.ignoredBgActive = false;
-      this.voiced = false;
-      if (this.state === 'open') this.evaluateHandoff();
-      return;
-    }
-    if (this.provisionalResume !== null) {
-      if (this.provisionalResume.endedPos === null) {
-        this.provisionalResume.endedPos = pos;
-        this.voiced = false;
-        this.deps.hooks.onProvisionalResumeEnded?.(this.provisionalResume.startPos, pos);
-      }
+    if (this.speaker) {
+      this.speaker.end(pos);
+      this.onSpeakerProgress(false);
       return;
     }
     if (!this.voiced) return;
@@ -366,18 +310,16 @@ export class InputTurn {
     if (this.current?.state === 'open' && this.wantsRoll) this.rollCurrent();
   }
 
-  /** 当前草稿是否属于明确等待或明显未完成（静音时不强行提交给模型） */
-  get isWaitingForContinuation(): boolean {
-    const text = this.draft.text.trim();
-    if (!text) return false;
-    const evaluation = this.deps.handoff.evaluate({ text, definiteText: this.draft.definiteText }, 0);
-    return evaluation.verdict === 'explicit_wait' || evaluation.verdict === 'incomplete';
-  }
-
-  /** 静音/挂断前的显式收口：有话就交棒，没话就作废；respectExplicitWait=true 时终稿若首次出现等待/未完成仍保留回合（R03） */
-  async finalizeNow(options?: { respectExplicitWait?: boolean }): Promise<void> {
-    if (this.state !== 'open') return;
-    await this.beginFinalize({ forced: !options?.respectExplicitWait, respectExplicitWait: options?.respectExplicitWait });
+  /** Latch the media cutoff even while final ASR or identity evidence is in flight. */
+  async finalizeNow(options?: { respectExplicitWait?: boolean; cutoffPos?: number }): Promise<void> {
+    if (this.state === 'done') return;
+    if (options?.respectExplicitWait) {
+      this.captureVoiced = false;
+      this.muteCutoff = Math.min(options.cutoffPos ?? this.currentAudioPosition, this.currentAudioPosition);
+      this.predictions.invalidate();
+      this.speaker?.end(this.muteCutoff);
+    }
+    if (this.state === 'open') await this.beginFinalize({ forced: !options?.respectExplicitWait });
   }
 
   cancel(reason: InputCancelReason): void {
@@ -405,6 +347,7 @@ export class InputTurn {
       session: null as unknown as PrebufferedAsrSession,
       fromPos,
       fedToPos,
+      fedBytes: initial?.length ?? 0,
       state: 'open',
       endPromise: null,
       error: null,
@@ -473,7 +416,7 @@ export class InputTurn {
   /** 无声期间连接已释放，重新起声：从这段起声的引导音处开新流接续 */
   private resumeStream(onsetPos: number, now: number): void {
     const fromPos = Math.max(this.streamBoundaryPos, onsetPos - this.samplesFor(this.deps.params.onsetLeadInMs));
-    const toPos = this.currentAudioPosition;
+    const toPos = Math.max(fromPos, this.speaker ? this.speaker.through : this.currentAudioPosition);
     this.openStream(fromPos, Buffer.concat(this.acceptedAudio(fromPos, toPos)), toPos, now);
   }
 
@@ -482,7 +425,7 @@ export class InputTurn {
     if (!slot || slot.state !== 'open') return;
     const ageMs = this.msFor(slot.fedToPos - slot.fromPos);
     const { streamSoftMaxMs, streamHardMaxMs, idleRollMs } = this.deps.params.asr;
-    if (!this.voiced && this.unvoicedFromPos !== null && this.msFor(slot.fedToPos - this.unvoicedFromPos) >= idleRollMs) {
+    if (!this.speaker?.waiting && !this.voiced && this.unvoicedFromPos !== null && this.msFor(this.currentAudioPosition - this.unvoicedFromPos) >= idleRollMs) {
       this.rollCurrent(); // 长静音：释放云连接，回合继续存在
       return;
     }
@@ -511,6 +454,11 @@ export class InputTurn {
   }
 
   private endSlot(slot: StreamSlot): void {
+    if (this.speaker && !slot.fedBytes) {
+      slot.state = 'cancelled';
+      slot.session.abort();
+      return;
+    }
     slot.state = 'ending';
     slot.endPromise = slot.session.end().then(
       (result) => {
@@ -528,7 +476,7 @@ export class InputTurn {
   }
 
   private evaluateHandoff(): void {
-    if (this.provisionalResume || this.unvoicedFromPos === null || this.state !== 'open') return;
+    if (this.muteCutoff !== null || this.speaker?.waiting || this.unvoicedFromPos === null || this.state !== 'open') return;
     const { handoff, guard, hooks } = this.deps;
     const position = guard.position;
     const silenceMs = this.msFor(position - this.unvoicedFromPos);
@@ -541,27 +489,18 @@ export class InputTurn {
     let evidence: EndpointVerdict | undefined;
     if (handoff.hasAsyncJudge && (window || input.text.trim())) {
       // Once the context is all silence the model has no new prosody to score. Keep the last
-      // observation and wait for real speech; never feed a rejected speaker to the endpoint.
-      const at = window ? Math.min(position, this.ownerAudioCutoffPos ?? Infinity,
-        this.unvoicedFromPos + this.samplesFor(1_500)) : this.unvoicedFromPos;
+      // observation and wait for real speech; replace rejected bystander ranges with silence so
+      // nearby chatter neither leaks into the model nor starves the owner's trailing silence.
+      const at = window ? Math.min(position, this.unvoicedFromPos + this.samplesFor(1_500)) : this.unvoicedFromPos;
       const key = `${this.unvoicedFromPos}:${this.draft.revision}`;
       evidence = this.predictions.observe(key, at, this.samplesFor(200), signal => {
         if (window) {
-          let from = Math.max(this.firstSpeechPos, at - window);
-          for (let i = this.rejectedRanges.length - 1; i >= 0; i--) {
-            const rejected = this.rejectedRanges[i]!;
-            if (rejected.from >= at) continue;
-            from = Math.max(from, rejected.to);
-            break;
-          }
-          const slice = this.audio.contiguousTail(from, at);
-          if (this.deps.params.sampleRate !== 16_000 || slice.missingSamples || !slice.audio.length) {
-            return Promise.resolve('uncertain');
-          }
-          input.audio = { pcm: slice.audio, turnSamples: at - this.firstSpeechPos, language: this.deps.language };
+          const audio = this.endpointAudioAt(at, window);
+          if (!audio) return Promise.resolve({ verdict: 'uncertain', unavailable: false });
+          input.audio = audio;
         }
-        return this.predict(input, signal);
-      }, () => this.evaluateHandoff());
+        return this.predict(input, signal).then(verdict => ({ verdict, unavailable: verdict === 'uncertain' && handoff.degraded }));
+      }, () => this.evaluateHandoff(), position, this.samplesFor(1_000));
       if (evidence === undefined) {
         hooks.onState('thinking_wait');
         return;
@@ -570,11 +509,36 @@ export class InputTurn {
     const evaluation = handoff.evaluate(input, silenceMs, evidence);
     hooks.onState(evaluation.state);
     if (evaluation.action === 'cancel_empty') {
-      if (this.current?.state === 'open') void this.beginFinalize();
+      if (this.current?.state === 'open') void this.beginFinalize({ fromEmptyCancel: true });
       else this.cancel('no_speech');
     } else if (evaluation.action === 'handoff') {
       void this.beginFinalize({ acousticComplete: !!window && evidence === 'complete' });
     }
+  }
+
+  private endpointAudioAt(at: number, window: number): EndpointJudgeInput['audio'] | null {
+    if (this.deps.params.sampleRate !== 16_000) return null;
+    const from = Math.max(this.firstSpeechPos, at - window);
+    if (at <= from || at <= this.firstSpeechPos) return null;
+    const pcm = this.buildEndpointAudio(from, at);
+    if (!pcm || pcm.length === 0) return null;
+    return { pcm, turnSamples: at - this.firstSpeechPos, language: this.deps.language };
+  }
+
+  private buildEndpointAudio(from: number, to: number): Buffer | null {
+    if (to <= from) return null;
+    const contiguous = this.audio.contiguousTail(from, to);
+    if (contiguous.missingSamples > 0 || contiguous.audio.length === 0) return null;
+    const start = contiguous.actualFromPos;
+    const end = contiguous.toPos;
+    if (end <= start) return null;
+    if (!this.speaker) return contiguous.audio;
+    const masked = Buffer.alloc(contiguous.audio.length);
+    for (const region of this.speaker.covered(start, end)) {
+      const offset = (region.from - start) * 2;
+      contiguous.audio.copy(masked, offset, offset, (region.to - start) * 2);
+    }
+    return masked;
   }
 
   private async predict(input: EndpointJudgeInput, signal: AbortSignal): Promise<EndpointVerdict> {
@@ -585,14 +549,30 @@ export class InputTurn {
     return verdict;
   }
 
-  private async beginFinalize(opts?: { forced?: boolean; respectExplicitWait?: boolean; acousticComplete?: boolean }): Promise<void> {
+  private async beginFinalize(opts?: { forced?: boolean; acousticComplete?: boolean; fromEmptyCancel?: boolean }): Promise<void> {
     if (this.state !== 'open') return;
     this.state = 'finalizing';
     const generation = ++this.finalizeGeneration;
     this.pendingTurnId = randomUUID();
     this.deps.hooks.onState('finalizing');
     // 候选音频截止位置：此后到达的发言若在不可撤销点之前，撤销本次交棒
-    const cutoffPos = this.deps.guard.position;
+    const cutoffPos = this.muteCutoff ?? this.deps.guard.position;
+    if (this.speaker) {
+      const judgedEnd = this.speaker.ownerEnd;
+      await this.speaker.drain(cutoffPos);
+      if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return;
+      if (!this.speaker.hasOwner) { this.cancel(this.speaker.rejectionReason); return; }
+      this.syncSpeakerClock();
+      if (this.current?.state === 'open') this.feedVerifiedTo(this.current, cutoffPos);
+      // A previously unresolved tail can contain more of the owner's speech. The
+      // natural verdict scored an earlier pause and must see the new endpoint.
+      if (!opts?.forced && this.muteCutoff === null && this.speaker.ownerEnd !== judgedEnd) {
+        this.predictions.invalidate();
+        this.reopenAfterCutoff(cutoffPos);
+        this.evaluateHandoff();
+        return;
+      }
+    }
     const handoffSilenceMs = this.unvoicedFromPos === null ? null : this.msFor(cutoffPos - this.unvoicedFromPos);
     const closeStart = performance.now();
     if (this.current?.state === 'open') {
@@ -629,22 +609,46 @@ export class InputTurn {
     }
     // 复审 D01 + R03 + C06：ASR 终稿可能首次给出「让我想想」或自然半句；
     // 静音触发收终稿时（respectExplicitWait=true）同样必须在不可撤销边界重评实际终稿！
-    if (!opts?.forced || opts?.respectExplicitWait) {
+    if (!opts?.forced) {
       const context = this.deps.hooks.getHandoffContext?.();
-      const input = { text, definiteText: this.draft.definiteText, context };
+      const input: EndpointJudgeInput = { text, definiteText: this.draft.definiteText, context };
       const handoff = this.deps.handoff;
       let verdict: EndpointVerdict | undefined;
-      if (handoff.audioWindowSamples) {
-        // Re-read the final transcript for explicit waits; the audio range already scored is unchanged.
-        verdict = opts?.acousticComplete ? 'complete' : 'uncertain';
+      if (this.muteCutoff !== null) {
+        // 主动静音提交截止位置前的已说内容，终稿里的明确等待另行保留。
+        verdict = undefined;
+      } else if (handoff.audioWindowSamples) {
+        if (opts?.acousticComplete) {
+          // Re-read the final transcript for explicit waits; the audio range already scored is unchanged.
+          verdict = 'complete';
+        } else if (opts?.fromEmptyCancel) {
+          // Empty-cancel flushed late ASR text after the stream closed: score the final causal tail once.
+          const at = this.unvoicedFromPos === null
+            ? cutoffPos
+            : Math.min(cutoffPos, this.unvoicedFromPos + this.samplesFor(1_500));
+          const audio = this.endpointAudioAt(at, handoff.audioWindowSamples);
+          if (audio) {
+            input.audio = audio;
+            verdict = await this.predictions.final(signal => this.predict(input, signal));
+          } else {
+            verdict = 'uncertain';
+          }
+        } else {
+          verdict = 'uncertain';
+        }
       } else if (handoff.hasAsyncJudge) {
         verdict = await this.predictions.final(signal => this.predict(input, signal));
       }
       if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return;
       const postEval = handoff.evaluate(input, 0, verdict);
-      if (postEval.verdict === 'explicit_wait' || postEval.verdict === 'incomplete' ||
-          (handoff.audioWindowSamples && postEval.action !== 'handoff') || (handoff.hasAsyncJudge && handoff.degraded && postEval.verdict === 'uncertain')) {
-        this.state = 'open';
+      // Read the latch after every await. Mute during finalization has the same
+      // meaning as mute before it. Only an explicit request to wait survives mute.
+      const hold = this.muteCutoff !== null ? detectExplicitWait(text) :
+        postEval.verdict === 'explicit_wait' || postEval.verdict === 'incomplete' ||
+        (handoff.audioWindowSamples !== undefined && postEval.action !== 'handoff') ||
+        (handoff.hasAsyncJudge && handoff.degraded && postEval.verdict === 'uncertain');
+      if (hold) {
+        this.reopenAfterCutoff(cutoffPos);
         this.unvoicedFromPos ??= this.deps.guard.position;
         this.deps.hooks.onState(postEval.state);
         return;
@@ -659,10 +663,18 @@ export class InputTurn {
       text,
       degraded: this.draft.degraded,
       ...(this.draft.degraded && this.draft.degradedReason ? { degradedReason: this.draft.degradedReason } : {}),
-      pcm: this.collectPcm(),
+      pcm: this.collectPcm(cutoffPos),
       audioFromPos: this.audioFromPos,
       endPos: cutoffPos, handoffSilenceMs, asrCloseMs
     });
+  }
+
+  private reopenAfterCutoff(cutoff: number): void {
+    this.state = 'open';
+    if (this.speaker && this.captureVoiced && this.muteCutoff === null) {
+      this.speaker.begin(cutoff);
+      this.speaker.observe(this.currentAudioPosition);
+    }
   }
 
   /** 等终稿期间重新起声：撤销本次交棒，继续同一回合 */
@@ -682,6 +694,7 @@ export class InputTurn {
   }
 
   private abortStreams(): void {
+    this.speaker?.stop();
     for (const slot of this.streams) {
       if (slot.state === 'ended' || slot.state === 'failed' || slot.state === 'cancelled') continue;
       slot.state = 'cancelled';
@@ -690,30 +703,22 @@ export class InputTurn {
     this.current = null;
   }
 
-  private collectPcm(): Buffer[] {
-    return this.acceptedAudio(this.audioFromPos, this.ownerAudioCutoffPos ?? this.currentAudioPosition);
+  private collectPcm(end = this.muteCutoff ?? this.currentAudioPosition): Buffer[] {
+    return this.acceptedAudio(this.audioFromPos, end);
   }
 
   private acceptedAudio(from: number, to: number): Buffer[] {
-    const buffers: Buffer[] = [];
-    const add = (start: number, end: number) => {
-      if (end <= start) return;
-      const bytes = this.audio.sliceRange(start, end).audio;
-      if (bytes.length) buffers.push(bytes);
-    };
-    for (const rejected of this.rejectedRanges) {
-      if (rejected.to <= from) continue;
-      if (rejected.from >= to) break;
-      add(from, rejected.from);
-      from = Math.max(from, rejected.to);
-    }
-    add(from, to);
-    return buffers;
+    if (to <= from) return [];
+    const covered = this.speaker?.covered(from, to) ?? [{ from, to }];
+    return covered.map(r => this.audio.sliceRange(r.from, r.to).audio).filter(bytes => bytes.length > 0);
   }
 
   private feedVerifiedTo(slot: StreamSlot, to: number): void {
     if (to <= slot.fedToPos) return;
-    for (const pcm of this.acceptedAudio(slot.fedToPos, to)) slot.session.feed(pcm);
+    for (const pcm of this.acceptedAudio(slot.fedToPos, to)) {
+      slot.session.feed(pcm);
+      slot.fedBytes += pcm.length;
+    }
     slot.fedToPos = to;
   }
 

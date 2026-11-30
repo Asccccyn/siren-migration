@@ -284,6 +284,25 @@ describe('Siren P1 架构缺口回归', () => {
     expect(detectExplicitWait('他说"等一下，我想想"')).toBe(false);
   });
 
+  it('requires coverage of this exact PCM slice for ranged attribution and keeps final verification compatible', async () => {
+    const flags: Array<string | null> = [];
+    const pcm = [Buffer.alloc(640)];
+    let reply: Record<string, unknown> = { status: 'matched', matched: true };
+    const verify = createOidoSpeakerVerifier({ baseUrl: 'http://oido.test', token: 'test', fetchImpl: async url => {
+      flags.push(new URL(String(url)).searchParams.get('range_evidence'));
+      return Response.json(reply);
+    } });
+    expect(await verify(pcm, 16000, undefined, 'range')).toMatchObject({ status: 'unknown', reason: 'missing_range_evidence' });
+    expect(await verify(pcm, 16000, undefined, 'final')).toMatchObject({ status: 'owner' });
+    reply = { status: 'attributed', sample_count: 320, sample_rate_hz: 16000, lookahead_samples: 3200,
+      ranges: [{ from: 0, to: 180, status: 'matched' }, { from: 181, to: 320, status: 'bystander' }] };
+    expect(await verify(pcm, 16000, undefined, 'range')).toMatchObject({ status: 'unknown', reason: 'invalid_range_evidence' });
+    reply.ranges = [{ from: 0, to: 180, status: 'matched' }, { from: 180, to: 320, status: 'bystander' }];
+    expect(await verify(pcm, 16000, undefined, 'range')).toMatchObject({ status: 'unknown',
+      ranges: [{ from: 0, to: 180, status: 'owner' }, { from: 180, to: 320, status: 'bystander' }] });
+    expect(flags).toEqual(['1', null, '1', '1']);
+  });
+
   it('裁定 1 + 复审 D02/D10：旁人声与未登记 unknown 均不送模型、不误发 floor:pause，且不伪造假 EnvironmentObservation', async () => {
     const verifier = createOidoSpeakerVerifier({
       baseUrl: 'http://127.0.0.1:8791',
@@ -368,15 +387,12 @@ describe('2026-11-28 联合复审定向修复回归（D01/D02/D03/D05/D06/D07/D0
   });
 
   it('D03：声纹核验未决期间她再次起声续说，立即撤销旧核验并同一 input_id 续接，零漏音只提交一次', async () => {
-    let verifyCalls = 0;
+    let finalVerifyStarted = false;
     let releaseFirst!: (v: { status: 'owner' | 'cancelled' }) => void;
     let firstAborted = false;
-    const verifier = async (_pcm: Buffer[], _rate: number, signal?: AbortSignal) => {
-      verifyCalls += 1;
-      if (verifyCalls === 1) {
-        return { status: 'owner' as const };
-      }
-      if (verifyCalls === 2) {
+    const verifier = async (_pcm: Buffer[], _rate: number, signal?: AbortSignal, purpose?: 'range' | 'final') => {
+      if (purpose === 'final' && !finalVerifyStarted) {
+        finalVerifyStarted = true;
         return await new Promise<{ status: 'owner' | 'cancelled' }>((resolve) => {
           releaseFirst = resolve;
           signal?.addEventListener('abort', () => {
@@ -398,7 +414,7 @@ describe('2026-11-28 联合复审定向修复回归（D01/D02/D03/D05/D06/D07/D0
     await client.feed(500, 0.2);
     client.voice(false);
     await client.feed(300);
-    await until(() => verifyCalls >= 2, 3000, 'final verify in flight');
+    await until(() => finalVerifyStarted, 3000, 'final verify in flight');
     // 核验未决期间她又说了 400ms
     client.voice(true);
     await client.feed(400, 0.2);

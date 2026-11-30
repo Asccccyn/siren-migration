@@ -444,10 +444,10 @@ export class CallSession {
     if (this.muted === muted) return;
     this.muted = muted;
     if (muted) {
-      // 静音同时作用于用户输入与环境采集：明确等待/未完成时不强行提交，其余按已说的交棒；
+      // 主动静音停止用户及环境采集。截止位置前的本人发言收齐后提交，明确要求等待时保留回合。
       // 解除静音从新边界开始，不补发静音期间的音频
       this.deps.environment?.setPaused(true);
-      void this.input.finalizeNow({ respectExplicitWait: true }).catch(() => undefined);
+      void this.input.finalizeNow({ respectExplicitWait: true, cutoffPos: pos }).catch(() => undefined);
     } else {
       // 客户端采样位置在静音期间继续前进：记为缺口并按客户端位置重新对齐
       if (pos > this.guard.position) this.guard.markGap(pos);

@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-30（上海，本地候选）通话使用 oído 的逐段采样归属过滤本人输入。点静音提交此前已说内容，明确要求等待时保留同一回合。配套契约见[通话协议](docs/REALTIME_PROTOCOL.md)。
+
 - 2026-11-29 候选构建，尚待生产发布。新安装首选腾讯 ASR、本地 LiveKit v1.1-mini 和 Breeze。声学证据走正式交棒链，统一采样边界处理续说、声纹与手机回执。安装、就绪检查和跨仓职责见 [Provider 说明](docs/PROVIDERS.md) 和 [架构说明](docs/ARCHITECTURE.md)。
 
 - 2026-11-28（**已部署并重启**，太平洋时间 02:56 验收，代码 `9617a5d` / 提交 `3d097e9`，发布目录 `~/Projects/siren-releases/joint-20261128-3d097e9`，版本 1.2.0，库 v7）：按 `oído → Superposition → Mariposa → estómago Content/Host → Siren` 顺序完成三仓配套切服（配套 oído `joint-20261128-b23dd07`、estómago `joint-20261128-c98b8c74`）。以 `NODE_ENV=production` 启动在 `127.0.0.1:8790`，沿用现役 `.env`（火山默认链路、`FILLER_ENABLED=false`、`ENVIRONMENT_ENABLED=false`、`OIDO_SPEAKER_VERIFY_ENABLED=false`、`local_tts.configured=false`），数据仍指向 `~/Projects/siren/data`，日志 `~/Projects/siren/data/logs/siren.log`。`/health` 与 `/` 返回 200，`call_turns`/`voice_assets` 计数（121/191）与切前备份 `~/Backups/joint-siren-calendar-20261128-021135` 一致；真机通话/声纹/本地 TTS 待后续实测与授权开启。
