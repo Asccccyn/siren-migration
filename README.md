@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-11-30（上海 16:43，生产）Siren `breeze-20261130-e090862` 已启用本机 Breeze 设计、试听、电话与语音条合成。就绪探测与宿主同版适配器的只读结果分别为 `local_tts.state=ready`、`active_tts=local`、`voiceDesign=true`。`VOICE_DEFAULT_PROFILE=zjm_v1` 对应char当次发起的设计档案名，保存成功即用于新的默认合成；上线核验时该档案尚未生成。此前的两份火山档案保留。实时与文件 ASR 仍为 `volc`。Siren 数据库备份 `~/Backups/siren-breeze-20261130-004310/`。
+
 - 2026-11-30（上海，本地候选）通话使用 oído 的逐段采样归属过滤本人输入。点静音提交此前已说内容，明确要求等待时保留同一回合。配套契约见[通话协议](docs/REALTIME_PROTOCOL.md)。
 
 - 2026-11-29 候选构建，尚待生产发布。新安装首选腾讯 ASR、本地 LiveKit v1.1-mini 和 Breeze。声学证据走正式交棒链，统一采样边界处理续说、声纹与手机回执。安装、就绪检查和跨仓职责见 [Provider 说明](docs/PROVIDERS.md) 和 [架构说明](docs/ARCHITECTURE.md)。
