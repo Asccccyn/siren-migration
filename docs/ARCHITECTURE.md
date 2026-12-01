@@ -51,7 +51,6 @@ Cloudflare Tunnel：`voice.example.invalid → http://127.0.0.1:8790`。
 | `packages/telemetry` | 结构化日志（credential 词段脱敏 + 指标白名单）+ 延迟采集 |
 | `packages/storage` | SQLite（voice_assets / call_sessions / call_turns）+ R2 / 本地对象存储 |
 | `packages/core-bridge` | 对接Peer Core（HttpCoreBridge / MockCoreBridge） |
-| `packages/providers/tencent-asr` | 腾讯实时 WS 和极速版录音文件识别 |
 | `packages/providers/local-asr` | Siren 的电话与语音条识别适配器和本机 Qwen3-ASR MLX 推理进程 |
 | `packages/providers/local-eou` | 只提供本机声学端点概率的工作进程 |
 | `packages/providers/local-tts` | Breeze 合成及音色配方映射 |

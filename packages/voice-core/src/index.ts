@@ -1,5 +1,5 @@
 export { localEndpointReady, LIVEKIT_MINI_MODEL } from './local-audio-endpoint.ts';
-export { loadConfig, assertProductionReadiness, localTtsConfigurationIssues, tencentAsrConfigurationIssues } from './config.ts';
+export { loadConfig, assertProductionReadiness, localTtsConfigurationIssues } from './config.ts';
 export type { SirenConfig, EnvSource } from './config.ts';
 export { parseEmotion, resolveStyle, emotionToFillerCategory } from './emotion.ts';
 export type { FillerCategory } from './emotion.ts';

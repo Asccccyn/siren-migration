@@ -32,9 +32,6 @@ importers:
       '@siren/provider-mock':
         specifier: workspace:*
         version: link:packages/providers/mock
-      '@siren/provider-tencent-asr':
-        specifier: workspace:*
-        version: link:packages/providers/tencent-asr
       '@siren/provider-volc-asr':
         specifier: workspace:*
         version: link:packages/providers/volc-asr
@@ -132,9 +129,6 @@ importers:
       '@siren/provider-mock':
         specifier: workspace:*
         version: link:../../packages/providers/mock
-      '@siren/provider-tencent-asr':
-        specifier: workspace:*
-        version: link:../../packages/providers/tencent-asr
       '@siren/provider-volc-asr':
         specifier: workspace:*
         version: link:../../packages/providers/volc-asr
@@ -235,18 +229,6 @@ importers:
         specifier: workspace:*
         version: link:../../contracts
 
-  packages/providers/tencent-asr:
-    dependencies:
-      '@siren/audio':
-        specifier: workspace:*
-        version: link:../../audio
-      '@siren/contracts':
-        specifier: workspace:*
-        version: link:../../contracts
-      ws:
-        specifier: ^8.18.0
-        version: 8.21.3
-
   packages/providers/volc-asr:
     dependencies:
       '@siren/audio':
@@ -325,9 +307,6 @@ importers:
       '@siren/provider-mock':
         specifier: workspace:*
         version: link:../providers/mock
-      '@siren/provider-tencent-asr':
-        specifier: workspace:*
-        version: link:../providers/tencent-asr
       '@siren/provider-volc-asr':
         specifier: workspace:*
         version: link:../providers/volc-asr

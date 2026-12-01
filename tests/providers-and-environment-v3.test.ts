@@ -1,13 +1,11 @@
 // 语音升级（2026-11-27，协议 v3，交接单 §4.0 #5）：
-// 确定性协议与单元验证：TencentStreamAsrProvider（含签名）、LocalTtsProvider（含半采样拼接/完整度/真取消）、
+// 确定性协议与单元验证：LocalTtsProvider（含半采样拼接/完整度/真取消）、
 // EnvironmentObserver（连续窗口、短促事件保留与原始发生时间、自身播放污染、静音与挂断真取消）。
-import { createHmac } from 'node:crypto';
 import http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { ProviderError, type EnvironmentObservation, type VoiceProfile } from '@siren/contracts';
 import { LocalTtsProvider, breezeSpeechText, buildInstruction } from '@siren/provider-local-tts';
-import { TencentStreamAsrProvider, buildHotwordList, buildSignedUrl } from '@siren/provider-tencent-asr';
 import { createLogger } from '@siren/telemetry';
 import { EnvironmentObserver } from '@siren/voice-core';
 
@@ -39,100 +37,6 @@ async function startHttpServer(handler: http.RequestListener): Promise<{ url: st
   cleanups.push(close);
   return { url: `http://127.0.0.1:${addr.port}`, close };
 }
-
-// ============================================================================
-// 1. Tencent ASR: 确定性签名、热词与协议流测试（执行稿 §6.8）
-// ============================================================================
-
-describe('TencentStreamAsrProvider 确定性签名与协议流', () => {
-  it('buildHotwordList 按权重范围 1–11 裁剪并过滤非法词', () => {
-    expect(buildHotwordList(['宿主用户', ' char ', '含|分隔,词', 'a'.repeat(31), 'bad\x01char'], 99)).toBe('宿主用户|11,char|11,含分隔词|11');
-    expect(buildHotwordList(['短词'], 0)).toBe('短词|1');
-    expect(buildHotwordList([])).toBeUndefined();
-  });
-
-  it('buildSignedUrl 严格按参数字典序计算 HMAC-SHA1 并 urlencode 签名', () => {
-    const url = buildSignedUrl(
-      {
-        appId: '1250000001',
-        secretId: 'AKIDtest123',
-        secretKey: 'SECRETKEYtest456',
-        endpoint: 'asr.cloud.tencent.com/asr/v2',
-        engineModelType: '16k_zh',
-        ttlS: 3600,
-        hotwords: ['宿主用户', 'char'],
-        hotwordWeight: 6
-      },
-      'voice123456',
-      1700000000
-    );
-    expect(url.startsWith('wss://asr.cloud.tencent.com/asr/v2/1250000001?')).toBe(true);
-    const parsed = new URL(url);
-    expect(parsed.searchParams.get('filter_modal')).toBe('0'); // 保留语气词
-    expect(parsed.searchParams.get('needvad')).toBe('1');
-    expect(parsed.searchParams.get('voice_format')).toBe('1');
-    expect(parsed.searchParams.get('hotword_list')).toBe('宿主用户|6,char|6');
-    expect(parsed.searchParams.get('timestamp')).toBe('1700000000');
-    expect(parsed.searchParams.get('expired')).toBe('1700003600');
-
-    // C02：按腾讯官方 SDK（format_sign_string/sign）独立验签——签名原文使用未 URL 编码的字典序参数，URL 查询串单独编码
-    const parsedEntries = [...parsed.searchParams.entries()]
-      .filter(([k]) => k !== 'signature')
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    const rawSignQuery = parsedEntries.map(([k, v]) => `${k}=${v}`).join('&');
-    const expectedSig = createHmac('sha1', 'SECRETKEYtest456')
-      .update(`asr.cloud.tencent.com/asr/v2/1250000001?${rawSignQuery}`)
-      .digest('base64');
-    expect(parsed.searchParams.get('signature')).toBe(expectedSig);
-  });
-
-  it('流式协议：按 6400 字节分包、按 index 替换分句、end 发终结帧并等 final=1', async () => {
-    const receivedBinary: number[] = [];
-    let sawEndFrame = false;
-    const srv = await startWsServer((ws) => {
-      ws.send(JSON.stringify({ code: 0, message: 'success', voice_id: 'v1' }));
-      ws.on('message', (data, isBinary) => {
-        if (isBinary) {
-          receivedBinary.push((data as Buffer).length);
-          if (receivedBinary.length === 1) {
-            ws.send(JSON.stringify({ code: 0, result: { slice_type: 1, index: 0, start_time: 0, end_time: 400, voice_text_str: '我刚' } }));
-            ws.send(JSON.stringify({ code: 0, result: { slice_type: 2, index: 0, start_time: 0, end_time: 800, voice_text_str: '我刚才说' } }));
-            ws.send(JSON.stringify({ code: 0, result: { slice_type: 1, index: 1, start_time: 900, end_time: 1200, voice_text_str: '对对' } }));
-          }
-          return;
-        }
-        const msg = JSON.parse(String(data)) as { type?: string };
-        if (msg.type === 'end') {
-          sawEndFrame = true;
-          ws.send(JSON.stringify({ code: 0, result: { slice_type: 2, index: 1, start_time: 900, end_time: 1400, voice_text_str: '对对对' }, final: 1 }));
-        }
-      });
-    });
-
-    const updates: string[] = [];
-    const provider = new TencentStreamAsrProvider({
-      appId: '1250',
-      secretId: 'sid',
-      secretKey: 'skey',
-      endpoint: `ws://127.0.0.1:${srv.port}/asr/v2`,
-      engineModelType: '16k_zh',
-      connectTimeoutMs: 2000
-    });
-    const stream = await provider.createStream({ hotwords: ['宿主用户'] }, {
-      onResult: (update) => updates.push(update.text)
-    });
-    // 喂 7000 字节（应拆成 1 包 6400B + 余下 600B 在 end() 时 flush）
-    stream.feed(Buffer.alloc(7000, 1));
-    await new Promise((r) => setTimeout(r, 40));
-    const finalResult = await stream.end();
-    expect(receivedBinary).toEqual([6400, 600]);
-    expect(sawEndFrame).toBe(true);
-    expect(updates).toEqual(['我刚', '我刚才说', '我刚才说对对', '我刚才说对对对']);
-    expect(finalResult.finality).toBe('final');
-    expect(finalResult.text).toBe('我刚才说对对对');
-    expect(finalResult.segments.map((s) => s.key)).toEqual(['slice_0', 'slice_1']);
-  });
-});
 
 // ============================================================================
 // 2. LocalTtsProvider：半采样边界、piece_end 完整度区分、真取消、健康与音色登记

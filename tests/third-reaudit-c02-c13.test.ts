@@ -1,7 +1,6 @@
 /**
- * 第三轮联合复审（2026-11-29）定向反例回归测试（Siren 仓：C02/C03/C05/C06/C08/C09/C11/C12/C13）。
+ * 第三轮联合复审（2026-11-29）定向反例回归测试（Siren 仓：C05/C06/C08/C09/C11/C12/C13）。
  */
-import { createHmac } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import http from 'node:http';
@@ -24,7 +23,6 @@ import type {
   TtsRequest
 } from '@siren/contracts';
 import type { CoreBridge, CoreTurnInput } from '@siren/core-bridge';
-import { TencentStreamAsrProvider, buildSignedUrl } from '@siren/provider-tencent-asr';
 import { CallTurnsRepository, MemoryObjectStore, VoiceAssetsRepository, openDatabase } from '@siren/storage';
 import {
   CallSession,
@@ -55,16 +53,6 @@ function makePcmFrame(value = 1000, samples = 320): Buffer {
   const buf = Buffer.alloc(samples * 2);
   for (let i = 0; i < samples; i++) buf.writeInt16LE(value, i * 2);
   return buf;
-}
-
-async function startWsServer(onConnection: (ws: import('ws').WebSocket, req: http.IncomingMessage) => void): Promise<{ port: number; close: () => Promise<void> }> {
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  wss.on('connection', onConnection);
-  await new Promise<void>((resolveReady) => wss.once('listening', resolveReady));
-  const addr = wss.address() as { port: number };
-  const close = () => new Promise<void>((resolveClose) => wss.close(() => resolveClose()));
-  cleanups.push(close);
-  return { port: addr.port, close };
 }
 
 async function startHttpServer(handler: http.RequestListener): Promise<{ url: string; port: number; close: () => Promise<void> }> {
@@ -198,149 +186,7 @@ function buildHarness(opts: {
   return { session, sent };
 }
 
-describe('第三轮联合复审反例回归（Siren C02/C03/C05/C06/C08/C09/C11/C12/C13）', () => {
-  it('C02：含中文姓名热词时，签名原文与腾讯官方 SDK format_sign_string/sign 完全一致，URL 单独编码', () => {
-    const fixedNow = 1764380000;
-    const fixedNonce = 123456789;
-    const url = buildSignedUrl(
-      {
-        appId: '1250000001',
-        secretId: 'AKIDexample',
-        secretKey: 'SECRETexample',
-        endpoint: 'asr.cloud.tencent.com/asr/v2',
-        engineModelType: '16k_zh',
-        ttlS: 3600,
-        hotwords: ['宿主用户', 'char'],
-        hotwordWeight: 5
-      },
-      'voiceidfixed001',
-      fixedNow,
-      fixedNonce
-    );
-    // 按腾讯官方 Python SDK format_sign_string 算法独立构造签名原文（原始未编码值按 key 字典序拼接）
-    const officialSignStr =
-      'asr.cloud.tencent.com/asr/v2/1250000001?' +
-      [
-        `engine_model_type=16k_zh`,
-        `expired=${fixedNow + 3600}`,
-        `filter_modal=0`,
-        `hotword_list=宿主用户|5,char|5`,
-        `needvad=1`,
-        `nonce=${fixedNonce}`,
-        `secretid=AKIDexample`,
-        `timestamp=${fixedNow}`,
-        `voice_format=1`,
-        `voice_id=voiceidfixed001`
-      ].join('&');
-    const officialSig = createHmac('sha1', 'SECRETexample').update(officialSignStr).digest('base64');
-    const parsed = new URL(url);
-    expect(parsed.searchParams.get('signature')).toBe(officialSig);
-    // 传输 URL 里的中文热词必须已 URL 编码
-    expect(url).toContain(encodeURIComponent('宿主用户|5,char|5'));
-  });
-
-  it('C03：应用握手 ACK 前零 PCM、同字 slice_type 1→2 透传 definite、无 final=1 以 1011 关闭按 degraded 透传原因', async () => {
-    // 1) 延迟应用握手 ACK：ACK 发送前收到 0 帧 PCM，ACK 后完整收到全部音频
-    let binaryBeforeAck = 0;
-    let ackSent = false;
-    let totalBinaryAfterAck = 0;
-    const srv1 = await startWsServer((ws) => {
-      ws.on('message', (data, isBinary) => {
-        if (isBinary) {
-          if (!ackSent) binaryBeforeAck += 1;
-          else totalBinaryAfterAck += (data as Buffer).length;
-          return;
-        }
-        const msg = JSON.parse(String(data)) as { type?: string };
-        if (msg.type === 'end') {
-          ws.send(JSON.stringify({ code: 0, final: 1 }));
-        }
-      });
-      setTimeout(() => {
-        ackSent = true;
-        ws.send(JSON.stringify({ code: 0, message: 'success', voice_id: 'v_ack' }));
-      }, 60);
-    });
-    const p1 = new TencentStreamAsrProvider({
-      appId: '1250',
-      secretId: 'sid',
-      secretKey: 'skey',
-      endpoint: `ws://127.0.0.1:${srv1.port}/asr/v2`,
-      engineModelType: '16k_zh',
-      connectTimeoutMs: 2000
-    });
-    const stream1 = await p1.createStream({}, {});
-    stream1.feed(Buffer.alloc(6400, 1));
-    await stream1.end();
-    expect(binaryBeforeAck).toBe(0);
-    expect(totalBinaryAfterAck).toBe(6400);
-
-    // 2) 同 index 同文本 slice_type 1 → 2 不能被字符串去重吞掉
-    const definiteFlags: boolean[] = [];
-    const srv2 = await startWsServer((ws) => {
-      ws.send(JSON.stringify({ code: 0, message: 'success', voice_id: 'v_stab' }));
-      let sent = false;
-      ws.on('message', (data, isBinary) => {
-        if (isBinary && !sent) {
-          sent = true;
-          ws.send(JSON.stringify({ code: 0, result: { slice_type: 1, index: 0, voice_text_str: '你今天想去哪儿？' } }));
-          ws.send(JSON.stringify({ code: 0, result: { slice_type: 2, index: 0, voice_text_str: '你今天想去哪儿？' } }));
-          return;
-        }
-        if (!isBinary && JSON.parse(String(data)).type === 'end') {
-          ws.send(JSON.stringify({ code: 0, final: 1 }));
-        }
-      });
-    });
-    const p2 = new TencentStreamAsrProvider({
-      appId: '1250',
-      secretId: 'sid',
-      secretKey: 'skey',
-      endpoint: `ws://127.0.0.1:${srv2.port}/asr/v2`,
-      engineModelType: '16k_zh',
-      connectTimeoutMs: 2000
-    });
-    const stream2 = await p2.createStream({}, {
-      onResult: (u) => definiteFlags.push(u.segments.every((s) => s.definite))
-    });
-    stream2.feed(Buffer.alloc(6400, 2));
-    await new Promise((r) => setTimeout(r, 40));
-    const r2 = await stream2.end();
-    expect(definiteFlags).toEqual([false, true]);
-    expect(r2.finality).toBe('final');
-
-    // 3) 仅发临时文字，收到 end 后以 1011 关闭且从未发 final=1 → 必须标 degraded + stream_closed_without_final（绝不能标 final）
-    const srv3 = await startWsServer((ws) => {
-      ws.send(JSON.stringify({ code: 0, message: 'success', voice_id: 'v_1011' }));
-      let sent = false;
-      ws.on('message', (data, isBinary) => {
-        if (isBinary && !sent) {
-          sent = true;
-          ws.send(JSON.stringify({ code: 0, result: { slice_type: 1, index: 0, voice_text_str: '半截临时文字' } }));
-          return;
-        }
-        if (!isBinary && JSON.parse(String(data)).type === 'end') {
-          ws.close(1011, 'upstream_crash');
-        }
-      });
-    });
-    const p3 = new TencentStreamAsrProvider({
-      appId: '1250',
-      secretId: 'sid',
-      secretKey: 'skey',
-      endpoint: `ws://127.0.0.1:${srv3.port}/asr/v2`,
-      engineModelType: '16k_zh',
-      connectTimeoutMs: 2000
-    });
-    const stream3 = await p3.createStream({}, {});
-    stream3.feed(Buffer.alloc(6400, 3));
-    await new Promise((r) => setTimeout(r, 40));
-    const r3 = await stream3.end();
-    expect(r3.finality).toBe('degraded');
-    expect(r3.degradedReason).toBe('stream_closed_without_final');
-    expect(r3.text).toBe('半截临时文字');
-  });
-
+describe('第三轮联合复审反例回归（Siren C05/C06/C08/C09/C11/C12/C13）', () => {
   it('C05/C06：否定/转述/时间副词不误触 pause 或 explicit_wait；自然半句「住在。」不抢发；附和按起声上下文过滤；语义 EOU 端口 degraded=false', async () => {
     // 明确暂停正反例
     expect(detectExplicitPause('停一下。')).toBe(true);

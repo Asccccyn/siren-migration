@@ -20,7 +20,6 @@
     "@siren/provider-elevenlabs": "workspace:*",
     "@siren/provider-local-tts": "workspace:*",
     "@siren/provider-mock": "workspace:*",
-    "@siren/provider-tencent-asr": "workspace:*",
     "@siren/provider-volc-asr": "workspace:*",
     "@siren/provider-volc-tts": "workspace:*",
     "@siren/storage": "workspace:*",

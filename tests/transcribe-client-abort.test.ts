@@ -16,7 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildWav } from '@siren/audio';
 import type { BatchAsrProvider, BatchAudioInput, TranscriptResult } from '@siren/contracts';
 import { MockAsrProvider } from '@siren/provider-mock';
-import { TencentBatchAsrProvider } from '@siren/provider-tencent-asr';
+import { LocalAsrProvider } from '@siren/provider-local-asr';
 import { VolcBatchAsrProvider } from '@siren/provider-volc-asr';
 import { openDatabase } from '@siren/storage';
 import { createLogger } from '@siren/telemetry';
@@ -169,7 +169,7 @@ describe('路由：真实客户端断开', () => {
 });
 
 describe('provider 边界', () => {
-  it('腾讯极速版：取消直达请求边界——上游连接被拆除，以 AbortError 落定而不是 provider 故障', async () => {
+  it('本地识别：取消直达请求边界——上游连接被拆除，以 AbortError 落定而不是 provider 故障', async () => {
     const upstream = { requested: false, closed: false };
     // 供应商收到请求后一直不回应（仍在计算）
     const server = http.createServer((_request, response) => {
@@ -180,16 +180,9 @@ describe('provider 边界', () => {
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
-      const provider = new TencentBatchAsrProvider({
-        appId: '1250000001',
-        secretId: 'sid',
-        secretKey: 'skey',
-        endpointUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/asr/flash/v1`,
-        engineType: '16k_zh',
-        timeoutMs: 1000
-      });
+      const provider = new LocalAsrProvider(`http://127.0.0.1:${(server.address() as { port: number }).port}`, 1000);
       const controller = new AbortController();
-      const pending = provider.transcribe({ audio: wav(), format: 'wav' }, controller.signal).catch((error: unknown) => error);
+      const pending = provider.transcribe({ audio: Buffer.alloc(3200), format: 'pcm' }, controller.signal).catch((error: unknown) => error);
       await waitFor(() => upstream.requested);
       controller.abort();
       expect(await pending).toMatchObject({ name: 'AbortError' });
@@ -200,20 +193,10 @@ describe('provider 边界', () => {
     }
   });
 
-  it('腾讯极速版：取消直达转码边界——在途的 ffmpeg 被终止并以 AbortError 落定；已取消的调用不启动转码', async () => {
+  it('本地识别：取消直达转码边界——在途的 ffmpeg 被终止并以 AbortError 落定；已取消的调用不启动转码', async () => {
     const ffmpeg = stalledFfmpeg();
     vi.mocked(spawn).mockImplementationOnce(() => ffmpeg.child as never);
-    const provider = new TencentBatchAsrProvider({
-      appId: '1250000001',
-      secretId: 'sid',
-      secretKey: 'skey',
-      endpointUrl: 'http://127.0.0.1:1/asr/flash/v1',
-      engineType: '16k_zh',
-      timeoutMs: 1000,
-      fetchImpl: async () => {
-        throw new Error('transcode boundary must settle before any request');
-      }
-    });
+    const provider = new LocalAsrProvider('http://127.0.0.1:1', 1000);
     const controller = new AbortController();
     let finished = false;
     const pending = provider

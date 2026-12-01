@@ -110,7 +110,7 @@ pnpm dev
 
 ## Provider与Core
 
-- 生产候选的实时与文件识别使用腾讯，`ASR_PROVIDER=disabled` 可显式暂停识别。电话、语音条、捏声和试听均使用本机 Breeze。火山配置不能用于生产选路。
+- 生产电话与语音条使用本机 Qwen3-ASR-1.7B，`ASR_PROVIDER=disabled` 可显式暂停识别。电话回复、语音条合成、捏声和试听使用本机 Breeze。火山配置不能用于生产选路。
 - 火山支持`VOLC_API_KEY`或`VOLC_APP_ID`+`VOLC_ACCESS_TOKEN`。流式ASR、批量ASR、TTS资源和端点说明见[PROVIDERS](docs/PROVIDERS.md)。
 - 个人音色放`data/voices/*.json`（gitignore）；空voiceId按档案provider读取环境兜底。实际TTS链路必须与档案provider匹配，不再用ASR或其他TTS供应商的并集放行。混合链路需选择匹配档案，不自动跨供应商映射音色ID。
 - 复刻音色与系统音色资源不同；真实资源开通、音色和听感本批未核实，不能复制历史声明当新验收。

@@ -150,7 +150,7 @@ export class CallCenter {
   async createCall(params: { conversationId?: string; voiceProfileId?: string; hotwords?: string[] }): Promise<CreateCallResult> {
     if (this.stopping) throw new Error('call_service_stopping');
     if (this.deps.asrName === 'disabled') {
-      throw new ProviderError('provider_unavailable', 'disabled', '语音识别已暂停，请配置腾讯 ASR。');
+      throw new ProviderError('provider_unavailable', 'disabled', '语音识别已暂停。');
     }
     // S1011-025：全局并发通话上限——实时 ASR/TTS 是计费资源，超限拒绝新通话
     if (this.sessions.size >= this.deps.config.maxConcurrentCalls) {

@@ -12,7 +12,7 @@ interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; s
 - `ASYNC_TTS_PROVIDER` 与 `REALTIME_TTS_PROVIDER` 默认使用 `local`。生产合成为本机 Breeze，显式火山选路会在装配时报告配置错误。
 - 档案必须匹配实际 TTS 链路，绝不自动跨供应商复用音色 ID，也绝不从 `local` 静默回退到 `volc`。
 
-开发环境缺少凭据时（除显式选择 `local` / `tencent` 必须 fail-fast 外）回退 Mock 并打警告；**生产环境直接拒绝启动**（`SIREN_ALLOW_MOCK_IN_PRODUCTION=true` 只豁免 mock provider 一组，不豁免 token / 签名 / R2 完整性检查）。
+开发环境缺少凭据时（仅适用于支持测试回退的 provider）回退 Mock 并打警告；**生产环境直接拒绝启动**（`SIREN_ALLOW_MOCK_IN_PRODUCTION=true` 只豁免 mock provider 一组，不豁免 token / 签名 / R2 完整性检查）。
 
 实时通话侧统一经 `RealtimeVoiceProvider` 边界：`CascadeRealtimeProvider` 组合「流式 ASR + 流式 TTS」并显式声明 `inputSampleRate / outputSampleRate`；所有 TTS 推理（电话片段、语音条、声音设计、试音）共享全局 `TtsScheduler`（`local` 强制单推理槽，电话片段优先级高于语音条，活动通话期间声音设计自动排队等待）。
 
@@ -58,16 +58,9 @@ python3.12 -m venv ~/Projects/siren-local-eou/venv-0.3.0
 
 Breeze 朗读台词支持原生 `(chuckles)` 和 `(laughs)`。有明确笑意指示时，独立的“噗”会转换为轻笑。引述字音和词内的“噗通”按原文。设计参考文本记录实际送入模型的台词。
 
-## 腾讯云 ASR（packages/providers/tencent-asr）
-
-- **定位**：显式选择的云端 ASR Provider（实时电话流 + 录音文件极速版语音条转写），与火山凭据完全隔离（`TENCENT_ASR_APP_ID` / `TENCENT_ASR_SECRET_ID` / `TENCENT_ASR_SECRET_KEY`）。选择 `ASR_PROVIDER=tencent` 时三项缺一即拒绝启动，不静默切回火山。获得数字 AppID 后，使用有 ASR 权限的子用户密钥。SecretKey 仅在创建时可见。[腾讯云语音识别接入](https://cloud.tencent.com/document/product/1093/54362)
-- **实时协议（v2 WebSocket）**：默认 `wss://asr.cloud.tencent.com/asr/v2/{appId}`。签名原文按原始键值字典序计算 HMAC-SHA1，传输 URL 单独做 URL 编码（与官方 SDK `format_sign_string`/`sign` 一致）；等待应用握手 `code=0` 回执后按音频时间节流补发 6400 字节分包，按 `result.index` 与 `slice_type`（含同文本 `1→2` 稳定性变化）上报快照，`end` 后仅在收到 `final=1` 时记完整结束，提前关闭或超时按 `degraded`/`failed` 透传原因；支持连接级 `hotword_list`（权重裁剪至 `1–11`）及表级 `TENCENT_ASR_HOTWORD_ID`。
-- **语音条批量转写（录音文件识别极速版 `asr/flash/v1`）**：默认 `TENCENT_ASR_BATCH_URL=https://asr.cloud.tencent.com/asr/flash/v1`，随 `ASR_PROVIDER=tencent` 自动启用（也可用 `ASR_BATCH_PROVIDER=tencent|disabled` 显式覆盖）。
-- **验证状态**：官方 SDK 中文热词签名向量、握手回执前零 PCM、同文本稳定态切换、异常关闭降级/失败及批量文件识别已通过本地隔离协议测试；**生产切换与真实腾讯云在线验收须另行授权执行**。
-
 ## 历史火山 ASR 适配器（packages/providers/volc-asr）
 
-> **隔离与保留原则**：生产现有 `VOLC_API_KEY` / `VOLC_APP_ID` / `VOLC_ACCESS_TOKEN` 完整保留、不可删除或改名；作为当前生产默认链路及显式切换时的独立 Provider，绝不作为 `local` 的静默兜底。
+> **隔离与保留原则**：生产现有 `VOLC_API_KEY` / `VOLC_APP_ID` / `VOLC_ACCESS_TOKEN` 完整保留、不可删除或改名；旧适配器供隔离开发和测试使用。
 
 - **批量**：`POST {VOLC_ASR_BATCH_URL}`（默认 `https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash`），Header `X-Api-App-Key` / `X-Api-Access-Key` / `X-Api-Resource-Id`（默认 `volc.bigasr.auc_turbo`）/ `X-Api-Request-Id` / `X-Api-Sequence: -1`；成败看响应头 `X-Api-Status-Code=20000000`。
 - **流式**：大模型流式识别 v3 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel`（支持 `VOLC_API_KEY` 单头鉴权或双件套）。partial 覆盖式更新；`definite=true` 的 final 只提交一次；支持热词注入。

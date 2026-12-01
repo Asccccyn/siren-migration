@@ -129,6 +129,11 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
     expect(typeof bundle.core.cancel).toBe('function');
   });
 
+  it.each(['ASR_PROVIDER', 'ASR_BATCH_PROVIDER'])('拒绝已退役的腾讯选路 %s', (key) => {
+    const config = loadConfig({ NODE_ENV: 'production', [key]: 'tencent' });
+    expect(() => buildProviders(config, silentLogger)).toThrow(`不支持的 ${key}: tencent`);
+  });
+
   it('显式 mock provider 在开发环境直接可用', () => {
     const config = loadConfig({ NODE_ENV: 'development', ASR_PROVIDER: 'mock', ASYNC_TTS_PROVIDER:'mock', REALTIME_TTS_PROVIDER:'mock' });
     const bundle = buildProviders(config, silentLogger);
