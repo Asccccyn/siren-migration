@@ -529,12 +529,12 @@ export class InputCoordinator {
       const outcomeKind: TurnOutcome = outcome.code === 'asr_timeout' ? 'asr_timeout' : outcome.code === 'audio_budget_exceeded' ? 'interrupted' : 'asr_failed';
       if (outcomeKind === 'interrupted' && !record.userText) record.userText = record.draftText;
       ledger.write(record, outcomeKind);
-      void ledger.archiveUserAudio(record);
+      if (outcomeKind === 'interrupted') void ledger.archiveUserAudio(record);
       this.host.sendJson({
         t: 'error',
         code: outcome.code,
         input_id: outcome.inputId,
-        message: outcome.code === 'audio_budget_exceeded' ? '本轮语音过长，已停止识别' : '没听清，请再说一遍'
+        message: outcome.code === 'audio_budget_exceeded' ? '本轮语音过长，已停止识别' : '这段语音转写失败，未发送。请稍后再试。'
       });
       this.releaseFloor(outcome.inputId, prevFloor, outcome.code);
       this.log.warn('input_failed', { input_id: outcome.inputId, code: outcome.code });

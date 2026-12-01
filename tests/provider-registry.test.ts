@@ -114,15 +114,12 @@ describe('Provider 注册与生产守卫（规范第 47 节）', () => {
   it('Provider 可替换：bundle 对象满足接口（duck typing 检查）', () => {
     const config = loadConfig({
       NODE_ENV: 'development',
-      LOCAL_TTS_MODEL_REVISION: 'test-model', LOCAL_TTS_SERVER_REVISION: 'test-server',
-      TENCENT_ASR_APP_ID: '1250000001',
-      TENCENT_ASR_SECRET_ID: 'sid',
-      TENCENT_ASR_SECRET_KEY: 'skey'
+      LOCAL_TTS_MODEL_REVISION: 'test-model', LOCAL_TTS_SERVER_REVISION: 'test-server'
     });
     const bundle = buildProviders(config, silentLogger);
-    expect(bundle.active.asr).toBe('tencent');
-    expect(bundle.active.asrBatch).toBe('tencent');
-    expect(bundle.active.asrEngineModel).toBe('16k_zh');
+    expect(bundle.active.asr).toBe('local');
+    expect(bundle.active.asrBatch).toBe('local');
+    expect(bundle.active.asrEngineModel).toBe('Qwen3-ASR-1.7B');
     expect(typeof bundle.asr.transcribe).toBe('function');
     expect(typeof bundle.asr.createStream).toBe('function');
     expect(typeof bundle.asrBatch.transcribe).toBe('function');

@@ -23,6 +23,9 @@ importers:
       '@siren/provider-elevenlabs':
         specifier: workspace:*
         version: link:packages/providers/elevenlabs-tts
+      '@siren/provider-local-asr':
+        specifier: workspace:*
+        version: link:packages/providers/local-asr
       '@siren/provider-local-tts':
         specifier: workspace:*
         version: link:packages/providers/local-tts
@@ -199,6 +202,18 @@ importers:
         specifier: workspace:*
         version: link:../../telemetry
 
+  packages/providers/local-asr:
+    dependencies:
+      '@siren/audio':
+        specifier: workspace:*
+        version: link:../../audio
+      '@siren/contracts':
+        specifier: workspace:*
+        version: link:../../contracts
+      ws:
+        specifier: ^8.18.0
+        version: 8.21.3
+
   packages/providers/local-tts:
     dependencies:
       '@siren/audio':
@@ -222,6 +237,9 @@ importers:
 
   packages/providers/tencent-asr:
     dependencies:
+      '@siren/audio':
+        specifier: workspace:*
+        version: link:../../audio
       '@siren/contracts':
         specifier: workspace:*
         version: link:../../contracts
@@ -298,6 +316,9 @@ importers:
       '@siren/provider-elevenlabs':
         specifier: workspace:*
         version: link:../providers/elevenlabs-tts
+      '@siren/provider-local-asr':
+        specifier: workspace:*
+        version: link:../providers/local-asr
       '@siren/provider-local-tts':
         specifier: workspace:*
         version: link:../providers/local-tts

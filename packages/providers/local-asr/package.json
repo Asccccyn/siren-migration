@@ -1,0 +1,12 @@
+{
+  "name": "@siren/provider-local-asr",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@siren/audio": "workspace:*",
+    "@siren/contracts": "workspace:*",
+    "ws": "^8.18.0"
+  }
+}

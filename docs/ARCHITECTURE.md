@@ -52,6 +52,7 @@ Cloudflare Tunnel：`voice.example.invalid → http://127.0.0.1:8790`。
 | `packages/storage` | SQLite（voice_assets / call_sessions / call_turns）+ R2 / 本地对象存储 |
 | `packages/core-bridge` | 对接Peer Core（HttpCoreBridge / MockCoreBridge） |
 | `packages/providers/tencent-asr` | 腾讯实时 WS 和极速版录音文件识别 |
+| `packages/providers/local-asr` | Siren 的电话与语音条识别适配器和本机 Qwen3-ASR MLX 推理进程 |
 | `packages/providers/local-eou` | 只提供本机声学端点概率的工作进程 |
 | `packages/providers/local-tts` | Breeze 合成及音色配方映射 |
 | `packages/providers/volc-asr` | 火山批量（auc one-shot）+ 流式（v3 sauc 大模型）识别 |
@@ -72,7 +73,7 @@ Cloudflare Tunnel：`voice.example.invalid → http://127.0.0.1:8790`。
 | 语义端点 | 首选本机 CPU LiveKit v1.1-mini。Siren 在 VAD 的停顿起点同时获取声学证据与流式转写。mini 只读取最近最多 2 秒有效 PCM 及本轮自首次起声的采样数，使用模型随附的语言阈值。明确等待与明显未完成表达受保护。 |
 | 对话与输出 | estómago 拥有用户消息、同会话执行顺序、工具与模型正本。Siren 以稳定回复/分段标识调度合成和真实播放回执。旧音频可在新轮生成时继续播，前序流封口并到达播放终态才解除顺序屏障。 |
 
-部署配置首选腾讯电话流与文件识别、本地 LiveKit 端点、Breeze TTS。声线必须绑定可重建的本地档案。现有环境的 TTS 选路与凭据在独立发布步骤处理。Qwen3-ASR-1.7B MLX 在端点稳定后作为隔离质量对照，0.6B 用于资源与性能对照。Mariposa 的 Qwen Embedding 继续承担 Recall，estómago 的 EmbeddingGemma 继续承担图文索引。这两个检索模型按现状驻留。
+默认识别引擎为本地 Qwen3-ASR-1.7B MLX，电话流和语音条共用权重。LiveKit 负责交棒，Breeze 负责合成。声线必须绑定可重建的本地档案。Mariposa 的 Qwen Embedding 承担 Recall，estómago 的 EmbeddingGemma 承担图文索引。实际在线选路见运行中的 Siren 健康接口。
 
 单条识别结果可以修订。同一条供应商流内可用后续音频修订临时文字；云连接因长静音滚动后，旧流封存的前缀仍由旧流负责。分句、物理流关闭与用户交棒分别结算。用户音频较早结束但提交回执仍在途时，协议使用提交采样截止位置去重并认领真正的新语音。
 

@@ -1,6 +1,6 @@
 /**
  * 腾讯 ASR 全面替换验收测试（2026-11-28 排障单 §二）：
- * - 默认 ASR_PROVIDER=tencent，未设 ASR_BATCH_PROVIDER 时语音条同样走腾讯极速版（不缺口、不回退火山）
+ * - 显式 ASR_PROVIDER=tencent 时，语音条随实时识别选择腾讯极速版。
  * - 缺配置、握手拒绝、非零码、断流、重试与超时均明确失败，火山 ASR 零调用
  * - 独立隔离实例：/health 与 call_sessions 记录 tencent 与实际 engine_model_type，
  *   电话实时流 + 普通语音条上传转写全链路走腾讯，火山 TTS 可独立保留
@@ -54,9 +54,10 @@ async function startHttpServer(handler: http.RequestListener): Promise<{ url: st
 }
 
 describe('腾讯 ASR 全面替换（实时 + 语音条极速版 + 零火山回退）', () => {
-  it('默认配置即选用 tencent 实时与批量；即使配了火山凭据，缺腾讯凭据也明确报错且不回退火山', () => {
+  it('显式选择腾讯实时与批量时，缺腾讯凭据明确报错', () => {
     const cfg = loadConfig({
       NODE_ENV: 'production',
+      ASR_PROVIDER: 'tencent',
       VOLC_APP_ID: 'volc-app',
       VOLC_ACCESS_TOKEN: 'volc-token',
       CORE_BASE_URL: 'http://127.0.0.1:9999',
@@ -178,7 +179,7 @@ describe('腾讯 ASR 全面替换（实时 + 语音条极速版 + 零火山回�
         DATA_ROOT: root,
         DATABASE_PATH: join(root, 'siren.db'),
         LOCAL_OBJECT_DIR: join(root, 'objects'),
-        // 故意不设 ASR_PROVIDER 与 ASR_BATCH_PROVIDER：验证默认即走腾讯
+        ASR_PROVIDER: 'tencent', // 语音条随显式实时选路。
         TENCENT_ASR_APP_ID: '1250000001',
         TENCENT_ASR_SECRET_ID: 'AKID_ISOLATED',
         TENCENT_ASR_SECRET_KEY: 'SECRET_ISOLATED',

@@ -18,6 +18,7 @@ import { ProviderError } from '@siren/contracts';
 import { HttpCoreBridge, MockCoreBridge } from '@siren/core-bridge';
 import type { CoreBridge } from '@siren/core-bridge';
 import { ElevenLabsTtsProvider } from '@siren/provider-elevenlabs';
+import { LocalAsrProvider } from '@siren/provider-local-asr';
 import { LocalTtsProvider } from '@siren/provider-local-tts';
 import { MockAsrProvider, MockTtsProvider } from '@siren/provider-mock';
 import { TencentBatchAsrProvider, TencentStreamAsrProvider } from '@siren/provider-tencent-asr';
@@ -42,6 +43,7 @@ export interface ProviderBundle {
   voiceDesign: VoiceDesignProvider | null;
   /** 本地 provider 的健康探测（未选本地=null） */
   localTtsHealth: (() => Promise<{ ok: boolean; state: string }>) | null;
+  localAsrHealth?: () => Promise<boolean>;
   /** TTS 统一调度（本地一个全局推理槽；云端无限并发） */
   ttsScheduler: TtsScheduler;
   core: CoreBridge;
@@ -63,7 +65,7 @@ export interface ProviderBundle {
 
 // An explicitly suspended recognizer never opens a provider connection or returns a fake transcript.
 const asrDisabled = async (): Promise<never> => {
-  throw new ProviderError('provider_unavailable', 'disabled', '语音识别已暂停，请配置腾讯 ASR。');
+  throw new ProviderError('provider_unavailable', 'disabled', '语音识别已暂停。');
 };
 const disabledRecognizer: AsrProvider = { createStream: asrDisabled, transcribe: asrDisabled };
 
@@ -71,7 +73,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   const warnings: string[] = [];
   const isProd = config.env === 'production' && !config.allowMockInProduction;
   if (config.env === 'production' && Object.values(config.providers).includes('volc')) {
-    throw new Error('火山已退出生产语音链。合成请选择 local，识别请选择 tencent 或显式 disabled。');
+    throw new Error('火山已退出生产语音链。合成请选择 local，识别可选 local、tencent 或 disabled。');
   }
   const productionTts = (p: string) => p === 'local' || (p === 'mock' && config.allowMockInProduction);
   if (config.env === 'production' && ![config.providers.asyncTts, config.providers.realtimeTts].every(productionTts)) {
@@ -82,6 +84,9 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   // --- ASR（实时流） ---
   let asr: AsrProvider;
   let asrName = config.providers.asr;
+  const localAsr = asrName === 'local' || config.providers.asrBatch === 'local'
+    ? new LocalAsrProvider(config.localAsrUrl, config.realtime.asr.connectTimeoutMs)
+    : null;
   let asrEngineModel: string | null = null;
   let tencentBatch: TencentBatchAsrProvider | null = null;
   const getTencentBatch = (): TencentBatchAsrProvider => {
@@ -101,7 +106,10 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     return tencentBatch;
   };
   const volcAsrReady = Boolean((config.volc.appId && config.volc.accessToken) || config.volc.apiKey);
-  if (asrName === 'disabled') {
+  if (asrName === 'local') {
+    asr = localAsr!;
+    asrEngineModel = localAsr!.model;
+  } else if (asrName === 'disabled') {
     asr = disabledRecognizer;
   } else if (asrName === 'mock') {
     assertMockAllowed(isProd, 'ASR_PROVIDER');
@@ -115,7 +123,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     asrName = 'mock(dev-fallback)';
     asr = new MockAsrProvider();
   } else if (asrName === 'tencent') {
-    // 腾讯 ASR（默认主用）：配置不全明确报缺什么，绝不静默换火山或 mock（任何环境）
+    // 显式选择腾讯时仍验证凭据。
     const issues = tencentAsrConfigurationIssues(config);
     if (issues.length > 0) throw new Error(`ASR_PROVIDER=tencent 配置不全：${issues.join('；')}`);
     const stream = new TencentStreamAsrProvider({
@@ -141,7 +149,10 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   let asrBatch: BatchAsrProvider;
   let asrBatchName: string | null;
   if (config.providers.asrBatch) {
-    if (config.providers.asrBatch === 'disabled') {
+    if (config.providers.asrBatch === 'local') {
+      asrBatch = localAsr!;
+      asrBatchName = 'local';
+    } else if (config.providers.asrBatch === 'disabled') {
       asrBatch = disabledRecognizer;
       asrBatchName = 'disabled';
     } else if (config.providers.asrBatch === 'tencent') {
@@ -158,11 +169,11 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
       asrBatch = new MockAsrProvider();
       asrBatchName = 'mock';
     } else {
-      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 tencent | disabled | mock，volc 仅历史测试）`);
+      throw new Error(`不支持的 ASR_BATCH_PROVIDER: ${config.providers.asrBatch}（可选 local | tencent | disabled | mock，volc 仅历史测试）`);
     }
-  } else if (asrName === 'tencent') {
-    asrBatch = getTencentBatch();
-    asrBatchName = 'tencent';
+  } else if (asrName === 'local' || asrName === 'tencent') {
+    asrBatch = asr;
+    asrBatchName = asrName;
   } else if (asrName === 'disabled') {
     asrBatch = disabledRecognizer;
     asrBatchName = 'disabled';
@@ -344,6 +355,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
     realtimeTts,
     voiceDesign: local,
     localTtsHealth: local ? () => local.health() : null,
+    localAsrHealth: localAsr ? () => localAsr.ready() : undefined,
     ttsScheduler,
     core,
     store,

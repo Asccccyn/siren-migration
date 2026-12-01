@@ -273,6 +273,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<SirenApp>
     uptimeStart: Date.now(),
     ttsQueue: () => providers.ttsScheduler.pending(),
     localTts: providers.localTtsHealth,
+    localAsr: providers.localAsrHealth,
     endpointMode: config.realtime.handoff.judge,
     localEndpoint: config.realtime.handoff.judge === 'local' ? () => localEndpointReady(config.realtime.handoff.endpointUrl) : undefined
   });

@@ -9,6 +9,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@siren/audio": "workspace:*",
     "@siren/contracts": "workspace:*",
     "ws": "^8.18.0"
   }

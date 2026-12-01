@@ -54,7 +54,8 @@ export interface SirenConfig {
     voiceId: string;
     httpTimeoutMs: number;
   };
-  /** 腾讯云语音识别（默认 ASR provider，含实时 WS v2 与极速版文件转写；与火山凭据互不相通） */
+  localAsrUrl: string;
+  /** 腾讯云语音识别（显式选用时接入实时 WS 与极速版文件转写） */
   tencent: {
     appId: string;
     secretId: string;
@@ -261,7 +262,7 @@ function resolvePaths(env: EnvSource, cwd: string, dataDir: string) {
 function resolveProviderSections(env: EnvSource) {
   return {
     providers: {
-      asr: env.ASR_PROVIDER?.trim() || 'tencent',
+      asr: env.ASR_PROVIDER?.trim() || 'local',
       asrBatch: env.ASR_BATCH_PROVIDER?.trim() || null,
       asyncTts: env.ASYNC_TTS_PROVIDER?.trim() || 'local',
       realtimeTts: env.REALTIME_TTS_PROVIDER?.trim() || 'local'
@@ -288,6 +289,7 @@ function resolveProviderSections(env: EnvSource) {
       voiceId: env.VOLC_VOICE_ID ?? '',
       httpTimeoutMs: num(env, 'VOLC_HTTP_TIMEOUT_MS', 15000)
     },
+    localAsrUrl: env.LOCAL_ASR_URL?.trim() || 'http://127.0.0.1:8796',
     tencent: {
       appId: (env.TENCENT_ASR_APP_ID ?? '').trim(),
       secretId: (env.TENCENT_ASR_SECRET_ID ?? '').trim(),

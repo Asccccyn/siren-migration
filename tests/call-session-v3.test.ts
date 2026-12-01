@@ -236,7 +236,8 @@ describe('用户回合：提交边界与原声保护', () => {
   });
 
   it('ASR 失败：明确 error 帧，不提交、不进模型，话轮落库 asr_failed', async () => {
-    const { client, core, h } = setup({ asr: new MockAsrProvider({ failEnd: true }) });
+    const put = vi.fn(async () => undefined);
+    const { client, core, h, db } = setup({ asr: new MockAsrProvider({ failEnd: true }), userAudioStore: { put } });
     await client.connect();
     client.startInput('in_fail');
     await client.speak();
@@ -244,6 +245,8 @@ describe('用户回合：提交边界与原声保护', () => {
     await until(() => h.texts().some((frame) => frame.t === 'error' && frame.code === 'asr_failed'), 2000, 'asr error frame');
     expect(core.inputs.filter((input) => !input.trigger)).toHaveLength(0);
     expect(client.userTurnRows()[0]?.outcome).toBe('asr_failed');
+    expect(put).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT id FROM voice_assets WHERE direction='user'").all()).toEqual([]);
   });
 
   it('ASR 建连失败：用回合自己保留的音频按同一边界重开一条（至多一次），仍然完成提交', async () => {

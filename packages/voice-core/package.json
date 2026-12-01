@@ -13,6 +13,7 @@
     "@siren/contracts": "workspace:*",
     "@siren/core-bridge": "workspace:*",
     "@siren/provider-elevenlabs": "workspace:*",
+    "@siren/provider-local-asr": "workspace:*",
     "@siren/provider-local-tts": "workspace:*",
     "@siren/provider-mock": "workspace:*",
     "@siren/provider-tencent-asr": "workspace:*",

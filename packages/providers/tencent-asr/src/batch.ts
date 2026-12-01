@@ -9,7 +9,7 @@
  * - 浏览器 MediaRecorder 产出的 webm 容器自动经本机 ffmpeg 无临时文件转码为 16k mono WAV 再上传
  * - 响应 JSON：{ code: 0, message, request_id, audio_duration, flash_result: [{ text, channel_id, sentence_list: [...] }] }
  */
-import { spawn } from 'node:child_process';
+import { transcodeToWav16k } from '@siren/audio';
 import {
   ProviderError,
   type AsrSegment,
@@ -100,7 +100,13 @@ export class TencentBatchAsrProvider implements BatchAsrProvider {
     let payloadAudio = input.audio;
     const voiceFormat = normalized.voiceFormat;
     if (normalized.needsTranscode) {
-      payloadAudio = await transcodeToWav16k(input.audio, this.config.ffmpegPath, Math.min(this.config.timeoutMs, 15000), signal);
+      try {
+        payloadAudio = await transcodeToWav16k(input.audio, this.config.ffmpegPath, Math.min(this.config.timeoutMs, 15000), signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        const reason = (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'ffmpeg not available' : 'failed to transcode audio to wav';
+        throw new ProviderError('invalid_audio', 'tencent-asr', `${reason} for tencent flash asr`, error);
+      }
     }
 
     const signed = buildFlashSignedRequest({
@@ -206,64 +212,4 @@ export class TencentBatchAsrProvider implements BatchAsrProvider {
       segments
     };
   }
-}
-
-async function transcodeToWav16k(audio: Buffer, ffmpegPath: string | undefined, timeoutMs: number, signal?: AbortSignal): Promise<Buffer> {
-  const candidates = ffmpegPath ? [ffmpegPath] : ['ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
-  let lastError: unknown;
-  for (const bin of candidates) {
-    try {
-      return await runFfmpegPipe(bin, audio, timeoutMs, signal);
-    } catch (error) {
-      signal?.throwIfAborted();
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        lastError = error;
-        continue;
-      }
-      throw new ProviderError('invalid_audio', 'tencent-asr', 'failed to transcode audio to wav for tencent flash asr', error);
-    }
-  }
-  throw new ProviderError('invalid_audio', 'tencent-asr', 'ffmpeg not available to transcode audio for tencent flash asr', lastError);
-}
-
-function runFfmpegPipe(bin: string, input: Buffer, timeoutMs: number, signal?: AbortSignal): Promise<Buffer> {
-  return new Promise<Buffer>((resolve, reject) => {
-    const child = spawn(bin, ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-ar', '16000', '-ac', '1', '-f', 'wav', 'pipe:1'], {
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let stop: { reason: unknown } | undefined;
-    let childError: Error | undefined;
-    const requestStop = (reason: unknown) => {
-      if (stop) return;
-      stop = { reason };
-      clearTimeout(timer);
-      child.kill('SIGKILL');
-    };
-    const timer = setTimeout(() => requestStop(new Error('ffmpeg transcode timed out')), timeoutMs);
-    timer.unref?.();
-    const onAbort = () => requestStop(signal?.reason);
-
-    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
-    child.once('error', (err) => { childError = err; });
-    child.once('close', (code) => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      // 发出停止信号后等子进程与管道实际关闭，再确认转码生命周期结束。
-      if (stop) { reject(stop.reason); return; }
-      if (childError) { reject(childError); return; }
-      const out = Buffer.concat(stdout);
-      if (code === 0 && out.length > 44) {
-        resolve(out);
-      } else {
-        reject(new Error(`ffmpeg exited ${code}: ${Buffer.concat(stderr).toString('utf8').slice(0, 200)}`));
-      }
-    });
-    child.stdin.on('error', () => { /* ignore EPIPE if ffmpeg exits early */ });
-    signal?.addEventListener('abort', onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    child.stdin.end(input);
-  });
 }
