@@ -122,7 +122,56 @@ describe('LocalTtsProvider 协议与边界测试', () => {
     expect(r3.completeness).toBe('unconfirmed');
   });
 
-  it('真取消：abort 发出 cancel 并等待服务端 cancelled 回执后才释放会话', async () => {
+  it('slows the same voice without transposing it and emits PCM before EOS', async () => {
+    const rate = 24000;
+    const tone = Buffer.alloc(rate * 2);
+    for (let i = 0; i < rate; i++) tone.writeInt16LE(Math.round(8000 * Math.sin(2 * Math.PI * 200 * i / rate)), i * 2);
+    let voiceId: string | undefined;
+    let finish: (() => void) | undefined;
+    const wsSrv = await startWsServer(ws => {
+      ws.send(JSON.stringify({ type: 'ready', sample_rate: rate }));
+      ws.on('message', raw => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === 'start') voiceId = msg.voice_id;
+        if (msg.type === 'end') {
+          for (let i = 0; i < tone.length; i += 1920) ws.send(tone.subarray(i, i + 1920));
+          finish = () => {
+            ws.send(JSON.stringify({ type: 'piece_end', finish: 'frame_limit' }));
+            ws.send(JSON.stringify({ type: 'done' }));
+          };
+        }
+      });
+    });
+    const provider = new LocalTtsProvider({
+      baseUrl: 'http://127.0.0.1:1', wsUrl: `ws://127.0.0.1:${wsSrv.port}`,
+      modelRevision: 'test', serverRevision: 'test', connectTimeoutMs: 2000
+    });
+    const packets: Buffer[] = [];
+    let completion: string | undefined;
+    for await (const part of provider.synthesizeStream({
+      text: '合成测试', profile: { ...LOCAL_PROFILE, defaultSpeed: 0.92 }, style: { emotion: 'warm' }, format: 'pcm'
+    })) {
+      if (!packets.length) {
+        expect(part.audio.length).toBeGreaterThan(0);
+        finish!();
+      }
+      expect(part.sampleRate).toBe(rate);
+      packets.push(part.audio);
+      completion = part.finish?.completeness;
+    }
+    const audio = Buffer.concat(packets);
+    const seconds = audio.length / (rate * 2);
+    let cycles = 0;
+    for (let i = 2; i < audio.length; i += 2) {
+      if (audio.readInt16LE(i - 2) <= 0 && audio.readInt16LE(i) > 0) cycles++;
+    }
+    expect(seconds).toBeCloseTo(1 / 0.92, 1);
+    expect(Math.abs(cycles / seconds - 200)).toBeLessThan(2);
+    expect(voiceId).toBe(LOCAL_PROFILE.voiceId);
+    expect(completion).toBe('truncated');
+  });
+
+  it.each([1, 0.92])('真取消：%s 倍速发出 cancel 并等待服务端 cancelled 回执后才释放会话', async speed => {
     let sawCancel = false;
     let releasedAt = 0;
     let cancelledSentAt = 0;
@@ -131,7 +180,8 @@ describe('LocalTtsProvider 协议与边界测试', () => {
       ws.on('message', (raw) => {
         const msg = JSON.parse(String(raw)) as { type?: string };
         if (msg.type === 'end') {
-          ws.send(Buffer.alloc(480), { binary: true });
+          ws.send(Buffer.alloc(4800), { binary: true });
+          ws.send(Buffer.alloc(4800), { binary: true });
         } else if (msg.type === 'cancel') {
           sawCancel = true;
           setTimeout(() => {
@@ -153,7 +203,7 @@ describe('LocalTtsProvider 协议与边界测试', () => {
     });
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 30);
-    await expect(provider.synthesize({ text: '长句子', profile: LOCAL_PROFILE, style: { emotion: 'neutral' }, format: 'pcm' }, ac.signal))
+    await expect(provider.synthesize({ text: '长句子', profile: LOCAL_PROFILE, style: { emotion: 'neutral', speed }, format: 'pcm' }, ac.signal))
       .rejects.toBeInstanceOf(ProviderError);
     releasedAt = Date.now();
     expect(sawCancel).toBe(true);

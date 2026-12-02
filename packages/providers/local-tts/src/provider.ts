@@ -32,6 +32,7 @@ import {
 } from '@siren/contracts';
 import WebSocket from 'ws';
 import { breezeSpeechText, buildInstruction } from './instruction.ts';
+import { adjustTempo } from './tempo.ts';
 
 export interface LocalTtsConfig {
   /** HTTP 入口（health / voices），如 http://127.0.0.1:8793 */
@@ -105,15 +106,24 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
     }
     const text = breezeSpeechText((request.ttsScript ?? request.text).trim(), request.style.direction || profile.defaultDirection);
     if (!text) throw new ProviderError('tts_failed', 'local-tts', 'empty text');
-    yield* this.runSession(
-      {
-        voiceId: profile.voiceId,
-        instruction: buildInstruction(request.style, profile.defaultDirection),
-        seed: profile.recipe?.kind === 'design' ? profile.recipe.seed : 42,
-        text
-      },
-      signal
-    );
+    const params = {
+      voiceId: profile.voiceId,
+      instruction: buildInstruction(request.style, profile.defaultDirection),
+      seed: profile.recipe?.kind === 'design' ? profile.recipe.seed : 42,
+      text
+    };
+    const speed = request.style.speed ?? profile.defaultSpeed;
+    if (speed === 1) {
+      yield* this.runSession(params, signal);
+      return;
+    }
+    try {
+      yield* adjustTempo(active => this.runSession(params, active), speed, signal);
+    } catch (error) {
+      if (signal?.aborted) throw abortError(signal);
+      if (error instanceof ProviderError) throw error;
+      throw new ProviderError('tts_failed', 'local-tts', 'could not adjust speech tempo', error);
+    }
   }
 
   /** 声音设计：只用描述生成一段朗读样例文本的音频（不需要先有克隆素材）；D14 消费真实 completeness */
