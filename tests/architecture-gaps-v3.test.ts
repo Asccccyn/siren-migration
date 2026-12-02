@@ -245,7 +245,8 @@ describe('Siren P1 架构缺口回归', () => {
   });
 
   it('P1-4 & P1-5：archiveReply 零帧失败段不冒充 complete；TtsRunTimeoutError 保留 provider_timeout；filler 不跳正文序号；引号正则修正', async () => {
-    const plan = new ResponsePlan('resp_1');
+    const profile = { id: 'p1', displayName: 'p1', language: 'zh-CN', provider: 'local', voiceId: 'v1', defaultEmotion: 'warm', defaultSpeed: 1 } as const;
+    const plan = new ResponsePlan('resp_1', () => profile);
     plan.insertFiller({ ttsScript: '嗯', direction: null });
     const s1 = plan.addSegment('第一句。', 'content', { ttsScript: '第一句。', direction: null });
     const s2 = plan.addSegment('第二句。', 'content', { ttsScript: '第二句。', direction: null });
@@ -259,7 +260,7 @@ describe('Siren P1 架构缺口回归', () => {
     const recorder = new CallTurnRecorder(undefined, createLogger({ level: 'error' }), {
       callId: 'c1',
       conversationId: 'conv',
-      profile: { id: 'p1', displayName: 'p1', language: 'zh-CN', provider: 'local', voiceId: 'v1', defaultEmotion: 'warm', defaultSpeed: 1 },
+      profile,
       modelRevision: null,
       assetsRepo: {
         findByMessageId: () => null,

@@ -36,6 +36,7 @@ export interface VoiceDesignServiceDeps {
 }
 
 export interface DesignAndSaveParams {
+  callId?: string;
   profileId: string;
   displayName: string;
   description: string;
@@ -106,7 +107,7 @@ export class VoiceDesignService {
   async designAndSave(params: DesignAndSaveParams, signal?: AbortSignal): Promise<DesignAndSaveResult> {
     const designer = this.requireDesigner();
     const designed = await this.deps.ttsScheduler.run(
-      { source: 'voice_design' },
+      { source: 'voice_design', callId: params.callId },
       signal,
       (runSignal) => designer.designVoice({
         description: params.description,
@@ -160,7 +161,7 @@ export class VoiceDesignService {
     });
 
     const encoded = await this.deps.ttsScheduler.run(
-      { source: 'voice_encode' },
+      { source: 'voice_encode', callId: params.callId },
       signal,
       (runSignal) => designer.encodeVoice({
         audio: designed.audio,
@@ -206,7 +207,7 @@ export class VoiceDesignService {
   /**
    * 从 Siren 持久参考资产重建本地服务侧的 voiceId 缓存（重启或缓存失效后恢复同一音色身份）。
    */
-  async rebuildVoice(profileId: string, signal?: AbortSignal): Promise<VoiceProfile> {
+  async rebuildVoice(profileId: string, signal?: AbortSignal, callId?: string): Promise<VoiceProfile> {
     const designer = this.requireDesigner();
     const profile = this.deps.profiles.get(profileId, profileId);
     assertTtsProfileCompatible(profile, this.deps.activeTtsName);
@@ -224,7 +225,7 @@ export class VoiceDesignService {
     // 跳过标准 44 字节 WAV 头取回 PCM16（或直接回退全字节）
     const pcm = wavBytes.length > 44 && wavBytes.subarray(0, 4).toString('ascii') === 'RIFF' ? wavBytes.subarray(44) : wavBytes;
     const encoded = await this.deps.ttsScheduler.run(
-      { source: 'voice_encode' },
+      { source: 'voice_encode', callId },
       signal,
       (runSignal) => designer.encodeVoice({
         audio: pcm,

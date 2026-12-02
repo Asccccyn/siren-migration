@@ -14,24 +14,26 @@ interface TtsProvider { synthesize(request, signal?): Promise<TtsAudioResult>; s
 
 开发环境缺少凭据时（仅适用于支持测试回退的 provider）回退 Mock 并打警告；**生产环境直接拒绝启动**（`SIREN_ALLOW_MOCK_IN_PRODUCTION=true` 只豁免 mock provider 一组，不豁免 token / 签名 / R2 完整性检查）。
 
-实时通话侧统一经 `RealtimeVoiceProvider` 边界：`CascadeRealtimeProvider` 组合「流式 ASR + 流式 TTS」并显式声明 `inputSampleRate / outputSampleRate`；所有 TTS 推理（电话片段、语音条、声音设计、试音）共享全局 `TtsScheduler`（`local` 强制单推理槽，电话片段优先级高于语音条，活动通话期间声音设计自动排队等待）。
+实时通话侧统一经 `RealtimeVoiceProvider` 边界：`CascadeRealtimeProvider` 组合「流式 ASR + 流式 TTS」并显式声明 `inputSampleRate / outputSampleRate`；所有 TTS 推理（电话片段、语音条、声音设计、试音）共享全局 `TtsScheduler`（`local` 强制单推理槽，电话片段优先级高于语音条，本通电话请求的设计和编码可在空闲槽中执行，已排队的电话片段优先）。
 
 ## 本地 Qwen3-ASR
 
-默认使用 Qwen3-ASR-1.7B 的 MLX 8 位权重。Mac 上在独立 Python 3.12 环境安装 `packages/providers/local-asr/requirements.txt`，下载 `moona3k/mlx-qwen3-asr-1.7b-8bit` 的版本 `22c8abe6a6772122dda5905967d7496d1d3e8dd2`，用该环境运行 `python packages/providers/local-asr/worker.py --model <本机权重目录>`。推理只读取本机文件，默认监听 `127.0.0.1:8796`。Siren 的 `/health` 返回实际选用的两路 provider、引擎名和 `local_asr.ready`。
+默认使用 Qwen3-ASR-1.7B 的 MLX 8 位权重。Mac 上在独立 Python 3.12 环境安装 `packages/providers/local-asr/requirements.txt`，下载 `moona3k/mlx-qwen3-asr-1.7b-8bit` 的版本 `22c8abe6a6772122dda5905967d7496d1d3e8dd2`，用该环境运行 `python packages/providers/local-asr/worker.py --model <Qwen权重目录> --vad-model <通话模型目录>/silero_vad.onnx`。推理只读取本机文件，默认监听 `127.0.0.1:8796`。Siren 的 `/health` 返回实际选用的两路 provider、引擎名和 `local_asr.ready`。
 
-电话将连续采样和已有个人热词交给本地模型，同一识别流的临时全文可随后文更新。Siren 仍负责各流合并、最终交棒和一次提交。语音条按原入口接收录音并在转码后运行文件识别。两路共享单线程模型实例。识别失败或超时的话轮保留结果码，原声不上架。
+电话先由 Silero VAD v6.2.1 确认连续人声，保留起声前的短缓冲，再交给 Qwen。默认人声分数为 0.55，最短有声时间为 200 ms，按 32 ms 帧向上取整。可通过工作进程参数 `--speech-threshold` 和 `--min-speech-ms` 调整。默认关闭姓名上下文提示，需要时在 Siren 配置 `LOCAL_ASR_HOTWORDS_ENABLED=true`。同一识别流的临时全文可随后文更新。Siren 仍负责各流合并、最终交棒和一次提交。语音条按原入口接收录音并在转码后运行文件识别。两路共享单线程模型实例。识别失败或超时的话轮保留结果码，原声不上架。
 
-## 本地 LiveKit v1.1-mini 端点
+## 本地声学与语义交棒
 
 首选组合在 `.env.example` 中显式选择本地实时与文件 ASR、`HANDOFF_JUDGE=local`、普通开口降音以及本地 Breeze。已有部署仍须核对正在运行的环境和声音档案，再决定发布。
 
-本机端点使用 `packages/providers/local-eou/worker.py`，模型随官方 `livekit-local-inference==0.3.0` 安装在独立 Python 3.12 环境。Siren 从固定回环地址调用，默认端口 8795。工作进程启动时预热一次，单进程同一时刻执行一次推理；忙时返回 503。每个请求只在内存中持有短音频。挂断和续说会撤销该通话的请求。已进入原生 CPU 算子的短计算可运行至本次返回，迟到结果无提交权。正常常驻进程可继续服务下一通。
+运行 `python3 scripts/install-call-models.py <通话模型目录>` 安装校验过的 Silero 与 FireRedChat 权重。FireRedChat 根据不带自动标点的中英文 ASR 终稿判断语义是否完整。声学先提出候选，语义未完就保留这个话轮，重新起声会撤销待提交结果。明确交棒口令沿用既有规则。
+
+本机端点使用 `packages/providers/local-eou/worker.py`，声学模型随官方 `livekit-local-inference==0.3.0` 安装在独立 Python 3.12 环境。Siren 从固定回环地址调用，默认端口 8795。工作进程启动时预热一次，单进程同一时刻执行一次推理；忙时返回 503。每个请求只在内存中持有短音频。挂断和续说会撤销该通话的请求。已进入原生 CPU 算子的短计算可运行至本次返回，迟到结果无提交权。正常常驻进程可继续服务下一通。
 
 ```sh
 python3.12 -m venv ~/Projects/siren-local-eou/venv-0.3.0
 ~/Projects/siren-local-eou/venv-0.3.0/bin/python -m pip install -r packages/providers/local-eou/requirements.txt
-~/Projects/siren-local-eou/venv-0.3.0/bin/python packages/providers/local-eou/worker.py --port 8795
+~/Projects/siren-local-eou/venv-0.3.0/bin/python packages/providers/local-eou/worker.py --text-model <通话模型目录>/firered --port 8795
 ```
 
 `GET /health/ready` 只查询已加载模型。Siren `GET /health` 的 `handoff.mode` 和 `handoff.ready` 可用于检查当前选路和就绪状态。`POST /v1/end-of-turn` 接收最多 32,000 个 16 kHz 单声道、PCM16 小端采样，类型为 `application/octet-stream`，`X-Turn-Samples` 表示从首次起声计算的总采样数，`X-Language` 用于读取随模型发布的阈值。响应包含固定模型身份、结束概率及阈值。工人不接收聊天文字，Siren 将该次证据绑定到当前输入、采集代次、草稿修订和停顿。来源见 [LiveKit 发布说明](https://community.livekit.io/t/we-just-released-livekit-turn-detector-v1-1-and-v1-1-mini/2602) 和 [官方采样适配](https://github.com/livekit/eot-bench)。
@@ -87,3 +89,9 @@ Breeze 朗读台词支持原生 `(chuckles)` 和 `(laughs)`。有明确笑意指
 批量 TTS、流式 TTS、声音设计、试音均统一经过 `TtsScheduler` 并接收 `AbortSignal`；排队等待期限（`TTS_QUEUE_TIMEOUT_MS`）与推理执行期限（`TTS_RUN_TIMEOUT_MS`）分别计量。排队取消立即落定，运行中取消等待前驱真正释放槽位后再放行后续任务。
 
 批量 ASR（`transcribe` 的 `signal`）是调用方取消：语音条转写的客户端断开经 `VoiceService` 直达 provider，在途的转码与供应商请求立即中止，迟到的结果不写回。供应商已受理的远端计算是否停止不在本服务控制范围。
+
+### 实时通话的环境观察与音色
+
+要启用环境分类，oído 需要启用 `OIDO_FLAG_ENVIRONMENT_ANALYSIS=true` 并加载 YAMNet 权重与类别映射。Siren 需要 `ENVIRONMENT_ENABLED=true`、oído 的内部地址 `OIDO_BASE_URL` 和匹配 Siren 主体的 `OIDO_SIREN_AUTH_TOKEN`。已接纳的人声话轮只携带与该采集区间重叠的声学事件，观察迟到时照常派发人声。
+
+使用默认音色的电话在每条回复首次需要音频时绑定已持久化的当前声线。通话创建方明确指定档案时锁定该档案。普通语音条继续在合成时读取 Siren 的默认值。

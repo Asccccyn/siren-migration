@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { pcmDurationMs } from '@siren/audio';
-import type { CallSegmentPlayback, SegmentPlaybackState, TtsCompleteness } from '@siren/contracts';
+import type { CallSegmentPlayback, SegmentPlaybackState, TtsCompleteness, VoiceProfile } from '@siren/contracts';
 import { REALTIME_OUTPUT_SAMPLE_RATE } from '@siren/contracts';
 
 export type SegmentState = 'pending' | 'synthesizing' | 'sent' | 'failed' | 'cancelled';
@@ -78,7 +78,14 @@ export class ResponsePlan {
   stagedOverflow = false;
   private nextContentSequence = 1;
 
-  constructor(readonly responseId: string) {}
+  private selectedVoice?: VoiceProfile;
+
+  constructor(readonly responseId: string, private readonly currentVoice: () => VoiceProfile) {}
+
+  /** Freeze the voice when this reply first needs audio, including any filler. */
+  get profile(): VoiceProfile {
+    return this.selectedVoice ??= this.currentVoice();
+  }
 
   addSegment(text: string, kind: 'filler' | 'content', script: { ttsScript: string; direction: string | null }): OutputSegment {
     const sequence = kind === 'filler' ? 0 : this.nextContentSequence++;

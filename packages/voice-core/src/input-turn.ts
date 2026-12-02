@@ -37,6 +37,8 @@ export type InputOutcome =
       pcm: Buffer[];
       audioFromPos: number;
       endPos: number;
+      speechFrom: number;
+      speechTo: number;
       handoffSilenceMs: number | null;
       asrCloseMs: number;
     }
@@ -104,6 +106,7 @@ export class InputTurn {
   /** C06：异步语义端点判定缓存与取消句柄 */
   private readonly predictions: PauseEvidence;
   private firstSpeechPos = 0;
+  private semanticHold: { pause: number; retryAt: number } | null = null;
   private wantsRoll = false;
   private finalizeGeneration = 0;
   private pendingTurnId: string | null = null;
@@ -277,6 +280,7 @@ export class InputTurn {
     if (this.state === 'done') return;
     this.captureVoiced = voiced;
     if (voiced) {
+      this.semanticHold = null;
       this.predictions.invalidate();
       this.everVoiced = true;
       this.lastVoicedStartPos = Math.max(this.lastVoicedStartPos, pos);
@@ -479,6 +483,7 @@ export class InputTurn {
     if (this.muteCutoff !== null || this.speaker?.waiting || this.unvoicedFromPos === null || this.state !== 'open') return;
     const { handoff, guard, hooks } = this.deps;
     const position = guard.position;
+    if (this.semanticHold?.pause === this.unvoicedFromPos && position < this.semanticHold.retryAt) return;
     const silenceMs = this.msFor(position - this.unvoicedFromPos);
     const input: EndpointJudgeInput = {
       text: this.draft.text,
@@ -640,6 +645,16 @@ export class InputTurn {
         verdict = await this.predictions.final(signal => this.predict(input, signal));
       }
       if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return;
+      if (this.muteCutoff === null && handoff.audioWindowSamples && verdict === 'complete') {
+        const previous = handoff.degraded;
+        verdict = await this.predictions.final(signal => handoff.confirmFinalText(input, this.deps.language, signal));
+        if (generation !== this.finalizeGeneration || this.state !== 'finalizing') return;
+        if (previous !== handoff.degraded) this.deps.hooks.onEndpointStatus?.(handoff.degraded);
+        if (this.unvoicedFromPos !== null && verdict !== 'complete') {
+          this.semanticHold = { pause: this.unvoicedFromPos,
+            retryAt: verdict === 'uncertain' ? this.currentAudioPosition + this.samplesFor(1000) : Infinity };
+        }
+      }
       const postEval = handoff.evaluate(input, 0, verdict);
       // Read the latch after every await. Mute during finalization has the same
       // meaning as mute before it. Only an explicit request to wait survives mute.
@@ -665,6 +680,7 @@ export class InputTurn {
       ...(this.draft.degraded && this.draft.degradedReason ? { degradedReason: this.draft.degradedReason } : {}),
       pcm: this.collectPcm(cutoffPos),
       audioFromPos: this.audioFromPos,
+      speechFrom: this.firstSpeechPos, speechTo: Math.min(this.unvoicedFromPos ?? cutoffPos, cutoffPos),
       endPos: cutoffPos, handoffSilenceMs, asrCloseMs
     });
   }

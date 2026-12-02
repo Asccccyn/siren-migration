@@ -46,6 +46,7 @@ export interface EndpointJudge {
   readonly degraded: boolean;
   judge(input: EndpointJudgeInput): EndpointVerdict;
   /** 可选异步语义判定（如本机 LiveKit v1.1-mini EOU 服务或 OpenAI 兼容轻量模型） */
+  finalText?(input: EndpointJudgeInput, language: string, signal: AbortSignal): Promise<EndpointVerdict>;
   judgeAsync?(input: EndpointJudgeInput, signal?: AbortSignal): Promise<EndpointVerdict>;
 }
 
@@ -369,6 +370,13 @@ export class HandoffController {
 
   get hasAsyncJudge(): boolean {
     return !this.params.timingOnly && typeof this.judge.judgeAsync === 'function';
+  }
+
+  async confirmFinalText(input: EndpointJudgeInput, language: string, signal: AbortSignal): Promise<EndpointVerdict> {
+    const guard = this.judge.judge(input);
+    if (guard === 'explicit_wait' || guard === 'incomplete') return guard;
+    if (HANDOFF_CUE_RE.test(lastClause(input.text)) && !isQuotedOrThirdPerson(input.text, lastClause(input.text))) return 'complete';
+    return this.judge.finalText ? this.judge.finalText(input, language, signal) : 'complete';
   }
 
   /** 按给定 verdict 计算当前静音时长下的动作（供同步规则与异步语义缓存共用） */

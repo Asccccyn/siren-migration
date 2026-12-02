@@ -140,7 +140,7 @@ export class CallCenter {
     if (cleaned > 0) {
       deps.logger.info('call_sessions_stale_cleaned', { rows: cleaned });
     }
-    deps.ttsScheduler.setActiveCalls(0);
+    deps.ttsScheduler.setActiveCalls([]);
   }
 
   get activeCount(): number {
@@ -162,7 +162,7 @@ export class CallCenter {
     assertTtsProfileCompatible(profile, this.deps.ttsName);
     const conversationId = params.conversationId ?? null;
     // 上下文在签发时刻冻结：token 属于哪个 conversation / profile 由服务端唯一决定
-    const { token, expiresAt } = this.tokens.issue(callId, conversationId, profile.id, params.hotwords);
+    const { token, expiresAt } = this.tokens.issue(callId, conversationId, profile.id, params.hotwords, params.voiceProfileId === undefined);
     this.deps.sessionsRepo?.insert({
       id: callId,
       conversation_id: conversationId,
@@ -194,6 +194,7 @@ export class CallCenter {
       callId: result.payload.callId,
       conversationId: result.payload.conversationId,
       voiceProfileId: result.payload.voiceProfileId,
+      ...(result.payload.followDefaultVoice ? { followDefaultVoice: true } : {}),
       ...(result.payload.hotwords ? { hotwords: result.payload.hotwords } : {}),
       expiresAt: new Date(result.payload.expiresAtMs).toISOString()
     };
@@ -218,7 +219,7 @@ export class CallCenter {
     const fallback = this.deps.profiles.defaultProfileId() ?? 'main';
     const baseProfile = this.deps.profiles.get(params.reservation.voiceProfileId, fallback);
     assertTtsProfileCompatible(baseProfile, this.deps.ttsName);
-    // 一通电话固定使用建呼时的声音档案快照：设置变更影响下一次适用任务，不使在途片段换引擎
+    // 显式指定的档案固定到挂断，默认音色按回复冻结。
     const profile = { ...baseProfile, voiceId: this.deps.profiles.resolveVoiceId(baseProfile) };
     const { realtime } = this.deps.config;
     const session = new CallSession({
@@ -227,6 +228,12 @@ export class CallCenter {
       callId: params.callId,
       conversationId: params.reservation.conversationId,
       profile,
+      replyProfile: () => {
+        if (!params.reservation.followDefaultVoice) return profile;
+        const selected = this.deps.profiles.get(undefined, this.deps.profiles.defaultProfileId() ?? 'main');
+        if (selected.provider !== profile.provider) return profile;
+        return { ...selected, voiceId: this.deps.profiles.resolveVoiceId(selected) };
+      },
       voice: this.voice,
       core: this.deps.core,
       synthesize: (callId, signal, run) => this.deps.ttsScheduler.run({ source: 'call_segment', callId }, signal, run),
@@ -244,8 +251,7 @@ export class CallCenter {
               sampleRate: this.voice.inputSampleRate,
               params: { windowS: realtime.environment.windowS, maxWindowS: realtime.environment.maxWindowS, ttlS: realtime.environment.ttlS },
               logger: this.deps.logger,
-              analyze: this.deps.environmentAnalyzer,
-              onObservation: (observation) => session.emitEnvironmentObservation(observation)
+              analyze: this.deps.environmentAnalyzer
             })
           }
         : {}),
@@ -258,14 +264,14 @@ export class CallCenter {
       onDestroyed: (destroyed) => {
         this.sessions.delete(destroyed.callId);
         this.tokens.revokeByCall(destroyed.callId);
-        this.deps.ttsScheduler.setActiveCalls(this.sessions.size);
+        this.deps.ttsScheduler.setActiveCalls(this.sessions.keys());
         const settled = destroyed.settled();
         this.retiring.set(destroyed.callId, settled);
         void settled.then(() => this.retiring.delete(destroyed.callId));
       }
     });
     this.sessions.set(params.callId, session);
-    this.deps.ttsScheduler.setActiveCalls(this.sessions.size);
+    this.deps.ttsScheduler.setActiveCalls(this.sessions.keys());
     return session;
   }
 
@@ -353,6 +359,6 @@ export class CallCenter {
       session.destroy(reason);
     }
     this.sessions.clear();
-    this.deps.ttsScheduler.setActiveCalls(0);
+    this.deps.ttsScheduler.setActiveCalls([]);
   }
 }

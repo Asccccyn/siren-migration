@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { StreamAsrProvider } from '@siren/contracts';
 import { TranscriptDraft } from '../packages/voice-core/src/transcript-draft.ts';
-import { LIVEKIT_MINI_MODEL } from '../packages/voice-core/src/local-audio-endpoint.ts';
+import { LIVEKIT_MINI_MODEL, TEXT_EOU_MODEL } from '../packages/voice-core/src/local-audio-endpoint.ts';
 import { isPlaybackBackchannel } from '../packages/voice-core/src/input-coordinator.ts';
 import { deferred, setup, until } from './v3-helpers.ts';
 
@@ -32,6 +32,12 @@ function recognizer(onFeed: (pcm: Buffer) => string): StreamAsrProvider {
 async function localCall(text: string, status = 200) {
   const payloads: Array<{ bytes: number; type?: string; turnSamples: number }> = [];
   const server = createServer(async (req, res) => {
+    if (req.url === '/v1/end-of-turn/text') {
+      let body = '';
+      for await (const bytes of req) body += bytes;
+      res.end(JSON.stringify({ model: TEXT_EOU_MODEL, probability: JSON.parse(body).text.includes('放在那张') ? 0.1 : 0.9, threshold: 0.5 }));
+      return;
+    }
     const parts: Buffer[] = [];
     for await (const chunk of req) parts.push(Buffer.from(chunk));
     payloads.push({ bytes: Buffer.concat(parts).length, type: req.headers['content-type'],
@@ -84,7 +90,7 @@ describe('acoustic evidence at the live handoff and speaker boundary', () => {
     expect(rig.client.frame('handoff_status').map(f => f.degraded)).toContain(false);
   });
 
-  it.each([['让我想想。', 200], ['我准备住在。', 200], ['这是正常问题吗？', 503]] as const)(
+  it.each([['我把它放在那张。', 200], ['让我想想。', 200], ['我准备住在。', 200], ['这是正常问题吗？', 503]] as const)(
     'holds %s under the selected endpoint status %i', async (text, status) => {
       const { rig, payloads } = await localCall(text, status);
       await rig.client.feed(9100);
@@ -306,6 +312,12 @@ describe('acoustic evidence at the live handoff and speaker boundary', () => {
   it('R2: hands off under local mode even when a bystander speaks right after the owner stops (continuous or multi-clause)', async () => {
     const endpointPayloads: Array<{ turnSamples: number; maxTrailingAbs: number }> = [];
     const server = createServer(async (req, res) => {
+    if (req.url === '/v1/end-of-turn/text') {
+      let body = '';
+      for await (const bytes of req) body += bytes;
+      res.end(JSON.stringify({ model: TEXT_EOU_MODEL, probability: JSON.parse(body).text.includes('放在那张') ? 0.1 : 0.9, threshold: 0.5 }));
+      return;
+    }
       const parts: Buffer[] = [];
       for await (const chunk of req) parts.push(Buffer.from(chunk));
       const pcm = Buffer.concat(parts);
@@ -370,6 +382,12 @@ describe('acoustic evidence at the live handoff and speaker boundary', () => {
   it('R3: retries local endpoint after transient 503 outage past the 1.5s audio cap and commits on recovery', async () => {
     let healthy = false;
     const server = createServer(async (req, res) => {
+    if (req.url === '/v1/end-of-turn/text') {
+      let body = '';
+      for await (const bytes of req) body += bytes;
+      res.end(JSON.stringify({ model: TEXT_EOU_MODEL, probability: JSON.parse(body).text.includes('放在那张') ? 0.1 : 0.9, threshold: 0.5 }));
+      return;
+    }
       for await (const _ of req) { /* consume */ }
       if (!healthy) {
         res.writeHead(503, { 'content-type': 'application/json' });
@@ -408,6 +426,12 @@ describe('acoustic evidence at the live handoff and speaker boundary', () => {
     let asrEnded = false;
     let rescored = 0;
     const server = createServer(async (req, res) => {
+    if (req.url === '/v1/end-of-turn/text') {
+      let body = '';
+      for await (const bytes of req) body += bytes;
+      res.end(JSON.stringify({ model: TEXT_EOU_MODEL, probability: JSON.parse(body).text.includes('放在那张') ? 0.1 : 0.9, threshold: 0.5 }));
+      return;
+    }
       for await (const _ of req) { /* consume */ }
       const ready = asrEnded;
       if (ready) rescored++;

@@ -10,7 +10,8 @@ import { z } from 'zod';
 import { ProviderError, SIREN_EMOTIONS } from '@siren/contracts';
 import type { TtsScheduler, VoiceDesignService } from '@siren/voice-core';
 
-const designBody = z.object({
+const callContext = z.object({ call_id: z.string().min(1).max(128).optional() });
+const designBody = callContext.extend({
   profile_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   display_name: z.string().min(1).max(64),
   description: z.string().min(2).max(500),
@@ -71,6 +72,7 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
     try {
       const result = await deps.voiceDesign.designAndSave({
         profileId: parsed.data.profile_id,
+        callId: parsed.data.call_id,
         displayName: parsed.data.display_name,
         description: parsed.data.description,
         sampleText: parsed.data.sample_text,
@@ -114,11 +116,13 @@ export function registerVoiceProfileRoutes(app: FastifyInstance, deps: VoiceProf
 
   app.post('/v1/voice-profiles/:id/rebuild', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const context = callContext.safeParse(request.body ?? {});
+    if (!context.success) return reply.code(400).send({ error: 'invalid_body' });
     const cancel = new AbortController();
     const onClose = (): void => { if (!reply.raw.writableEnded) cancel.abort(); };
     reply.raw.on('close', onClose);
     try {
-      const updated = await deps.voiceDesign.rebuildVoice(id, cancel.signal);
+      const updated = await deps.voiceDesign.rebuildVoice(id, cancel.signal, context.data.call_id);
       await reply.code(200).send({
         profile_id: updated.id,
         version: updated.version ?? 1,

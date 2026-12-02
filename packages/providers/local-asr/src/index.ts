@@ -23,7 +23,7 @@ export class LocalAsrProvider implements AsrProvider {
   readonly model = MODEL;
   private readonly origin: string;
 
-  constructor(baseUrl: string, private readonly connectTimeoutMs: number) {
+  constructor(baseUrl: string, private readonly connectTimeoutMs: number, private readonly useHotwords = false) {
     const url = new URL(baseUrl);
     if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
       throw new Error('LOCAL_ASR_URL 必须是本机回环 HTTP 服务地址');
@@ -35,8 +35,8 @@ export class LocalAsrProvider implements AsrProvider {
     try {
       const response = await fetch(this.origin + '/health', { signal: AbortSignal.timeout(1000), redirect: 'error' });
       if (!response.ok) return false;
-      const data = await response.json() as { ready?: boolean; model?: string };
-      return data.ready === true && data.model === MODEL;
+      const data = await response.json() as { ready?: boolean; model?: string; speech_gate?: string };
+      return data.ready === true && data.model === MODEL && data.speech_gate === 'silero-v6.2.1';
     } catch { return false; }
   }
 
@@ -116,7 +116,7 @@ export class LocalAsrProvider implements AsrProvider {
         },
         abort() { stop(failed('已取消本地识别'), false); }
       };
-      socket.once('open', () => socket.send(JSON.stringify({ language, hotwords: options.hotwords ?? [] })));
+      socket.once('open', () => socket.send(JSON.stringify({ language, hotwords: this.useHotwords ? options.hotwords ?? [] : [] })));
       socket.on('error', () => stop(new ProviderError('provider_unavailable', 'local-asr', '本地识别连接失败')));
       socket.once('close', () => stop(failed('本地识别连接提前结束')));
       socket.on('message', (raw, binary) => {

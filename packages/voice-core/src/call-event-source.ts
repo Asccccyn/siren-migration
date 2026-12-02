@@ -5,7 +5,7 @@
  * 没有宿主会话上下文（conversation_id）的通话如实不产生事件。
  * 投递（落库、重试）由 CallEventNotifier 负责，这里只组装事件内容。
  */
-import type { CallEvent, EnvironmentObservation } from '@siren/contracts';
+import type { CallEvent } from '@siren/contracts';
 import type { CallEventNotifier } from './call-events.ts';
 
 export class CallEventSource {
@@ -42,19 +42,6 @@ export class CallEventSource {
       initiator,
       reason,
       had_session: true
-    });
-  }
-
-  /** 环境观察（O 的正式结果的投递投影）→ 宿主上下文映射 */
-  environment(observation: EnvironmentObservation | undefined): void {
-    if (!observation) return;
-    this.emit({
-      type: 'environment_observation',
-      call_id: this.callId,
-      at: new Date().toISOString(),
-      state_version: Math.max(this.currentVersion, 1),
-      initiator: 'server',
-      observation
     });
   }
 

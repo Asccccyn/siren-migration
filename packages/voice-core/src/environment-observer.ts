@@ -49,7 +49,7 @@ export interface EnvironmentObserverDeps {
   logger: Logger;
   /** 未配置 O 分析=null：观察不可用，不提交任何窗口 */
   analyze: EnvironmentAnalyzer | null;
-  onObservation: (observation: EnvironmentObservation) => void;
+  onObservation?: (observation: EnvironmentObservation) => void;
 }
 
 interface Gap {
@@ -79,6 +79,12 @@ export class EnvironmentObserver {
   private lastSalientAt = 0;
   /** 轻量显著变化检测的噪声底（RMS，指数平滑） */
   private noiseFloor = 0;
+  private latest?: {
+    observation: EnvironmentObservation;
+    from: number;
+    to: number;
+    detected: EnvironmentAnalysisEvent[];
+  };
   private position = 0;
   private captureId = 'cap0';
 
@@ -95,6 +101,7 @@ export class EnvironmentObserver {
   setCaptureId(captureId: string): void {
     if (!captureId || captureId === this.captureId) return;
     this.captureId = captureId;
+    this.latest = undefined;
     this.generation += 1;
     this.inflightAbort?.abort();
     this.inflightAbort = null;
@@ -111,6 +118,41 @@ export class EnvironmentObserver {
     const durSamples = (this.window.endPosition ?? 0) - (this.window.startPosition ?? 0);
     if (durSamples < this.samplesFor(800)) return;
     void this.submit(Date.now(), reason);
+  }
+
+  /** Attach acoustic evidence only to the admitted speech interval in this capture.
+   * A late analysis never opens another turn or holds up dialogue indefinitely. */
+  async forSpeech(from: number, to: number): Promise<EnvironmentObservation | undefined> {
+    if (this.closed || this.paused || !this.available || to <= from) return;
+    const generation = this.generation;
+    this.triggerEarly('admitted_speech');
+    if (this.inflight) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([this.inflight, new Promise<void>(resolve => { timer = setTimeout(resolve, 300); })]);
+      } finally { clearTimeout(timer); }
+    }
+    const latest = this.latest;
+    if (this.closed || this.paused || this.generation !== generation || !latest ||
+        Date.parse(latest.observation.expires_at) <= Date.now()) return;
+    const start = Math.max(from, latest.from);
+    const end = Math.min(to, latest.to);
+    if (start >= end) return;
+    const epoch = Date.parse(latest.observation.window.from);
+    const events: EnvironmentSoundEvent[] = [];
+    for (const sound of latest.detected) {
+      if (sound.cls === 'speech') continue; // ordinary speech alone is not a background event
+      const a = Math.max(start, latest.from + this.samplesFor(sound.startMs));
+      const b = Math.min(end, latest.from + this.samplesFor(sound.endMs));
+      if (a >= b) continue;
+      events.push({
+        class: sound.cls, duration: sound.duration, uncertainty: sound.uncertainty,
+        at: new Date(epoch + (a - latest.from) * 1000 / this.deps.sampleRate).toISOString(),
+        end_at: new Date(epoch + (b - latest.from) * 1000 / this.deps.sampleRate).toISOString()
+      });
+    }
+    if (!events.length) return;
+    return { ...latest.observation, events, coverage: { analyzed_s: (end - start) / this.deps.sampleRate, gaps: [] } };
   }
 
   /** 上行帧到达（通话期间持续调用） */
@@ -144,6 +186,7 @@ export class EnvironmentObserver {
   setPaused(paused: boolean): void {
     this.paused = paused;
     if (paused) {
+      this.latest = undefined;
       this.generation += 1;
       this.inflightAbort?.abort();
       this.inflightAbort = null;
@@ -154,6 +197,7 @@ export class EnvironmentObserver {
   /** 通话终结：丢弃缓存与投递资格，真实取消在途分析并按代次丢弃迟到结果 */
   shutdown(): void {
     this.closed = true;
+    this.latest = undefined;
     this.generation += 1;
     this.inflightAbort?.abort();
     this.inflightAbort = null;
@@ -222,7 +266,7 @@ export class EnvironmentObserver {
           controller.signal
         );
         if (generation !== this.generation || this.closed) return; // 迟到结果：不进入已结束的通话
-        this.publish(result, { from, to }, pcm.length >> 1, contamination, windowCaptureId);
+        this.publish(result, { from, to }, pcm.length >> 1, contamination, windowCaptureId, startSample);
       } catch (error) {
         if (generation !== this.generation || this.closed) return;
         // 分析失败：这段没有结论，如实记为覆盖缺口；不阻塞通话
@@ -243,7 +287,8 @@ export class EnvironmentObserver {
     window: { from: string; to: string },
     analyzedSamples: number,
     contamination: number,
-    windowCaptureId: string
+    windowCaptureId: string,
+    startSample: number
   ): void {
     const { from, to } = window;
     const fromMs = Date.parse(from);
@@ -330,7 +375,8 @@ export class EnvironmentObserver {
       gaps: gaps.length,
       contaminated: observation.possibly_contaminated
     });
-    this.deps.onObservation(observation);
+    this.latest = { observation, from: startSample, to: startSample + analyzedSamples, detected: result.events };
+    this.deps.onObservation?.(observation);
   }
 
   private contaminationRatio(startSample: number, endSample: number): number {

@@ -13,7 +13,7 @@ import { singleSlotScheduler, silentLogger, testConfig, testProfiles } from './h
 describe('统一 TTS 调度：一个全局推理槽（A18）', () => {
   it('语音条与电话片段共用一个槽：任何时刻最多一个在推理，通话片段优先，取消分排队/运行两种', async () => {
     const scheduler = singleSlotScheduler({ queueTimeoutMs: 2000, runTimeoutMs: 60000, longJobQueueTimeoutMs: 600000 });
-    scheduler.setActiveCalls(0);
+    scheduler.setActiveCalls([]);
     let running = 0;
     let peak = 0;
     const order: string[] = [];
@@ -48,7 +48,7 @@ describe('统一 TTS 调度：一个全局推理槽（A18）', () => {
 
   it('活动通话内不启动声音设计：保持等待，通话结束后继续', async () => {
     const scheduler = singleSlotScheduler({ queueTimeoutMs: 3000, runTimeoutMs: 60000, longJobQueueTimeoutMs: 600000 });
-    scheduler.setActiveCalls(1);
+    scheduler.setActiveCalls(['phone']);
     const started: string[] = [];
     const design = scheduler.run({ source: 'voice_design' }, undefined, async () => { started.push('design'); });
     const segment = scheduler.run({ source: 'call_segment' }, undefined, async () => { started.push('segment'); });
@@ -56,7 +56,7 @@ describe('统一 TTS 调度：一个全局推理槽（A18）', () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(started).toEqual(['segment']);
     expect(scheduler.pending().map((job) => job.source)).toEqual(['voice_design']); // 等待是可见的
-    scheduler.setActiveCalls(0);
+    scheduler.setActiveCalls([]);
     await design;
     expect(started).toEqual(['segment', 'design']);
   });

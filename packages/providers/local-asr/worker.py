@@ -14,6 +14,7 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 
 import numpy as np
 from aiohttp import WSMsgType, web
+from speech_gate import SpeechGate, load_vad
 from mlx_qwen3_asr import Session
 from mlx_qwen3_asr.tokenizer import canonicalize_language
 
@@ -27,7 +28,8 @@ def float_samples(pcm):
     return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
 
 
-def make_app(model_path):
+def make_app(model_path, vad_path, speech_threshold, min_speech_ms):
+    vad = load_vad(vad_path)
     config = json.loads((model_path / "config.json").read_text())
     if config["model_type"] != "qwen3_asr" or config["thinker_config"]["text_config"]["hidden_size"] != 2048:
         raise ValueError("Expected Qwen3-ASR-1.7B weights")
@@ -54,7 +56,7 @@ def make_app(model_path):
         return await handler(request)
 
     async def health(request):
-        return web.json_response({"ready": session is not None, "model": MODEL})
+        return web.json_response({"ready": session is not None, "model": MODEL, "speech_gate": "silero-v6.2.1"})
 
     async def stream(request):
         ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024)
@@ -67,13 +69,14 @@ def make_app(model_path):
             state = await infer(session.init_streaming, language=canonicalize_language(init.get("language")),
                                 context="、".join(words), chunk_size_sec=1.0)
             await ws.send_json({"type": "ready", "model": MODEL})
+            gate = SpeechGate(vad, speech_threshold, min_speech_ms)
             pending = bytearray()
             last_text = ""
             async for frame in ws:
                 if frame.type == WSMsgType.BINARY:
                     if len(frame.data) % 2:
                         raise ValueError("Incomplete PCM sample")
-                    pending.extend(frame.data)
+                    pending.extend(gate.feed(frame.data))
                     while len(pending) >= CHUNK_BYTES:
                         samples = float_samples(pending[:CHUNK_BYTES])
                         del pending[:CHUNK_BYTES]
@@ -82,6 +85,10 @@ def make_app(model_path):
                             last_text = state.text
                             await ws.send_json({"type": "partial", "text": state.text})
                 elif frame.type == WSMsgType.TEXT and frame.json() == {"type": "end"}:
+                    pending.extend(gate.feed(b"", final=True))
+                    if not gate.admitted:
+                        await ws.send_json({"type": "final", "text": ""})
+                        break
                     if pending:
                         state = await infer(session.feed_audio, float_samples(pending), state)
                     state = await infer(session.finish_streaming, state)
@@ -135,6 +142,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8796)
+    parser.add_argument("--vad-model", type=Path, help="Silero 16 kHz ONNX (defaults to silero_vad.onnx alongside the ASR model directory)")
+    parser.add_argument("--speech-threshold", type=float, default=0.55)
+    parser.add_argument("--min-speech-ms", type=int, default=200)
     args = parser.parse_args()
-    web.run_app(make_app(args.model.resolve(strict=True)), host="127.0.0.1", port=args.port,
+    if not 32 <= args.min_speech_ms <= 1000:
+        parser.error("--min-speech-ms must be 32 to 1000")
+    if not 0 < args.speech_threshold < 1:
+        parser.error("--speech-threshold must be between 0 and 1")
+    weights = args.model.resolve(strict=True)
+    vad_path = args.vad_model or weights.parent / "silero_vad.onnx"
+    web.run_app(make_app(weights, vad_path, args.speech_threshold, args.min_speech_ms), host="127.0.0.1", port=args.port,
                 handler_cancellation=True, access_log=None)

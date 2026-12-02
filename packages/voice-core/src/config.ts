@@ -55,6 +55,7 @@ export interface SirenConfig {
     httpTimeoutMs: number;
   };
   localAsrUrl: string;
+  localAsrHotwords: boolean;
   elevenlabs: {
     apiKey: string;
     voiceId: string;
@@ -273,6 +274,7 @@ function resolveProviderSections(env: EnvSource) {
       voiceId: env.VOLC_VOICE_ID ?? '',
       httpTimeoutMs: num(env, 'VOLC_HTTP_TIMEOUT_MS', 15000)
     },
+    localAsrHotwords: bool(env, 'LOCAL_ASR_HOTWORDS_ENABLED', false),
     localAsrUrl: env.LOCAL_ASR_URL?.trim() || 'http://127.0.0.1:8796',
     elevenlabs: {
       apiKey: env.ELEVENLABS_API_KEY ?? '',

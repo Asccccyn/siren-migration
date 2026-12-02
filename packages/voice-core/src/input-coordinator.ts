@@ -61,6 +61,7 @@ export function hasFloorIntent(
 }
 
 export interface InputCoordinatorHost {
+  environment?: import('./environment-observer.ts').EnvironmentObserver | null;
   callId: string;
   logger: Logger;
   profile: VoiceProfile;
@@ -86,6 +87,7 @@ export interface InputCoordinatorHost {
       userText: string;
       audioRef?: string;
       audioDurationMs?: number;
+      environment?: import('@siren/contracts').EnvironmentObservation;
       degradedAsr?: boolean;
       degradedAsrReason?: string;
       metrics: LatencyTracker;
@@ -357,7 +359,7 @@ export class InputCoordinator {
       this.host.sendJson({ t: 'floor', action: 'pause', input_id: turn.inputId });
     } else {
       this.floorState = 'ducked';
-      this.host.sendJson({ t: 'floor', action: 'duck', input_id: turn.inputId, gain: 0.22 });
+      this.host.sendJson({ t: 'floor', action: 'duck', input_id: turn.inputId, gain: 0.55 });
     }
     this.host.onStateChanged();
   }
@@ -485,11 +487,12 @@ export class InputCoordinator {
       const archiveWork = ledger.archiveUserAudio(record).catch((err) => {
         this.log.warn('user_audio_archive_failed', { ...errorFields(err), turn_id: outcome.turnId });
       }).finally(() => { archiveMs = Math.round(performance.now() - committedAt); });
+      const observation = this.host.environment?.forSpeech(outcome.speechFrom, outcome.speechTo);
       const prevDispatch = this.dispatchChain;
       const orderedDispatch = (async () => {
         await prevDispatch;
         const priorWaitMs = Math.round(performance.now() - committedAt);
-        await archiveWork;
+        const [, environment] = await Promise.all([archiveWork, observation]);
         if (this.host.isEnded()) return;
         this.log.info('input_dispatch_timing', {
           input_id: outcome.inputId, turn_id: outcome.turnId, handoff_silence_ms: outcome.handoffSilenceMs,
@@ -501,6 +504,7 @@ export class InputCoordinator {
           userText: outcome.text,
           audioRef: record.audioRef ?? undefined,
           audioDurationMs,
+          environment,
           degradedAsr: outcome.degraded,
           ...(outcome.degraded && outcome.degradedReason ? { degradedAsrReason: outcome.degradedReason } : {}),
           metrics: record.metrics

@@ -51,7 +51,7 @@ function makeFakeDesigner(): VoiceDesignProvider & { encoded: number; synthCalls
 }
 
 describe('VoiceDesignService 声音设计、持久化、重建与调度', () => {
-  it('设计→落持久参考资产与磁盘档案→清空缓存后从参考资产重建→试音；活动通话期间自动等待', async () => {
+  it('设计→落持久参考资产与磁盘档案→清空缓存后从参考资产重建→试音；通话中完成设计与编码', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'siren-vd-'));
     tempDirs.push(dir);
     const db = openDatabase(join(dir, 'siren.db'));
@@ -80,9 +80,10 @@ describe('VoiceDesignService 声音设计、持久化、重建与调度', () => 
       logger
     });
 
-    // 1) 活动通话期间不新启动长任务 voice_design，保持可见等待；通话结束后自动继续
-    scheduler.setActiveCalls(1);
+    // 1) 本通电话的设计与编码在挂断前完成
+    scheduler.setActiveCalls(['phone']);
     const pendingDesign = svc.designAndSave({
+      callId: 'phone',
       profileId: 'jm_local',
       displayName: 'char',
       description: '温和清朗男声',
@@ -90,9 +91,6 @@ describe('VoiceDesignService 声音设计、持久化、重建与调度', () => 
       seed: 9,
       defaultDirection: '平静'
     });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(scheduler.pending().some((j) => j.source === 'voice_design' && !j.running)).toBe(true);
-    scheduler.setActiveCalls(0);
     const res = await pendingDesign;
     expect(res.profile.version).toBe(1);
     expect(res.profile.voiceId).toBe('lv_1');
@@ -100,6 +98,8 @@ describe('VoiceDesignService 声音设计、持久化、重建与调度', () => 
     expect(svc.defaultProfileId()).toBe('before-selection');
     expect((await svc.setDefaultProfile('jm_local')).id).toBe('jm_local');
     expect((await svc.setDefaultProfile('jm_local')).version).toBe(1);
+
+    scheduler.setActiveCalls([]);
 
     // 2) 重启后新注册表从磁盘加载同一档案并可从持久参考资产重建本地缓存
     const freshRegistry = new VoiceProfileRegistry({}, 'before-selection');

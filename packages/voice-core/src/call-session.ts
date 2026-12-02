@@ -52,6 +52,7 @@ export interface CallSessionDeps {
   callId: string;
   conversationId: string | null;
   profile: VoiceProfile;
+  replyProfile?: () => VoiceProfile;
   voice: RealtimeVoiceProvider;
   core: CoreBridge;
   /** 本通话片段的合成入口（经统一 TTS 调度与推理槽） */
@@ -181,7 +182,7 @@ export class CallSession {
     return new OutputEngine({
       callId: deps.callId,
       conversationId: deps.conversationId,
-      profile: deps.profile,
+      replyProfile: deps.replyProfile ?? (() => deps.profile),
       tts: deps.voice.tts,
       core: deps.core,
       synthesize: deps.synthesize,
@@ -225,6 +226,7 @@ export class CallSession {
       },
       ledger: this.ledger,
       floorMode: realtime.floorMode,
+      environment: deps.environment,
       sendJson: (message) => this.downlink.sendJson(message),
       isEnded: () => this.closed || this.closing,
       track: (work) => this.downlink.own(work),
@@ -522,9 +524,4 @@ export class CallSession {
   // -------------------------------------------------------------------------
   // 环境观察
   // -------------------------------------------------------------------------
-
-  /** 环境观察（O 的正式结果的投递投影）→ 宿主上下文映射 */
-  emitEnvironmentObservation(observation: CallEvent['observation']): void {
-    this.eventSource.environment(observation);
-  }
 }

@@ -55,6 +55,7 @@ export class HttpCoreBridge implements CoreBridge {
           turn_id: input.turnId,
           modality: input.modality,
           text: input.text,
+          ...(!input.trigger && input.text.trim() && input.environment ? { environment: input.environment } : {}),
           ...(input.audioRef ? { audio_ref: input.audioRef } : {}),
           ...(typeof input.audioDurationMs === 'number' && Number.isFinite(input.audioDurationMs) ? { audio_duration_ms: Math.round(input.audioDurationMs) } : {}),
           ...(input.degradedAsr ? { degraded_asr: true } : {}),

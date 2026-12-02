@@ -6,7 +6,7 @@
  * - 推理槽覆盖实际合成与当前流接收/清理，结束即释放，不等音频播完——所以前一段播放时
  *   就能合成下一段。
  * - 通话中待合成片段优先于尚未启动的普通语音和声音试做；已启动的有限片段正常完成。
- * - 活动通话内不启动会长时间占槽的声音设计/编码，保持为可见等待，通话结束后继续。
+ * - 本通电话请求的声音设计或编码可在槽空闲时启动，已排队的电话音频优先；无关长任务等通话结束。
  * - 排队等待期限与推理执行期限分别计量：任务尚未运行不会报"推理超时"。
  * - 取消传入任务本身：排队中的直接出队；运行中的经 signal 传给 provider，
  *   槽位在 provider 确认退出后才释放。
@@ -79,7 +79,7 @@ export class TtsScheduler {
   private readonly queue: Job[] = [];
   private readonly executing = new Set<Job>();
   private seq = 0;
-  private activeCalls = 0;
+  private activeCalls = new Set<string>();
 
   /** slots=Infinity 表示云端 provider：没有本地推理槽约束，直接透传 */
   constructor(
@@ -101,9 +101,9 @@ export class TtsScheduler {
   }
 
   /** 宿主当前活动通话数（活动通话内长任务保持等待） */
-  setActiveCalls(count: number): void {
-    this.activeCalls = Math.max(0, count);
-    if (this.activeCalls === 0) this.pump();
+  setActiveCalls(callIds: Iterable<string>): void {
+    this.activeCalls = new Set(callIds);
+    this.pump();
   }
 
   /** 当前排队/运行中的任务（健康与可见等待状态用） */
@@ -182,7 +182,8 @@ export class TtsScheduler {
       let best = -1;
       for (let i = 0; i < this.queue.length; i++) {
         const candidate = this.queue[i]!;
-        if (this.activeCalls > 0 && LONG_RUNNING.has(candidate.options.source)) continue;
+        if (this.activeCalls.size > 0 && LONG_RUNNING.has(candidate.options.source)
+          && (!candidate.options.callId || !this.activeCalls.has(candidate.options.callId))) continue;
         if (best < 0 || PRIORITY[candidate.options.source] < PRIORITY[this.queue[best]!.options.source]) best = i;
       }
       if (best < 0) return;

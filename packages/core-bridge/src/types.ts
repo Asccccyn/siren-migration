@@ -46,6 +46,7 @@ export interface CoreTurnInput {
   audioRef?: string;
   /** 本轮用户原声真实时长（ms）；供宿主如实写入 voice_transcripts.duration_ms */
   audioDurationMs?: number;
+  environment?: import('@siren/contracts').EnvironmentObservation;
   /** 本轮 ASR 终稿是否经降级（未获完整终稿，如超时或提前断开；如实透传，不掩盖可能缺尾） */
   degradedAsr?: boolean;
   /** 本轮 ASR 降级原因（如 final_timeout / stream_closed_without_final） */

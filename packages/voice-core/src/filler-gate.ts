@@ -4,7 +4,7 @@
  * 回复开始等待首音时安排一次延迟播放；正文首音到达、用户开口或收尾时取消。
  * 她在说话或在想的时候不插等待音；本电话已有任何音频出声后也不再插。
  */
-import type { ServerWsMessage, SirenEmotion } from '@siren/contracts';
+import type { ServerWsMessage } from '@siren/contracts';
 import { REALTIME_OUTPUT_SAMPLE_RATE } from '@siren/contracts';
 import { pcmDurationMs } from '@siren/audio';
 import type { Logger } from '@siren/telemetry';
@@ -33,8 +33,6 @@ export class FillerGate {
     private readonly fillers: FillerManager,
     private readonly delayMs: number,
     private readonly queue: CallOutputQueue,
-    private readonly profileId: string,
-    private readonly emotion: SirenEmotion,
     private readonly port: FillerGatePort
   ) {}
 
@@ -70,7 +68,7 @@ export class FillerGate {
     // 注意不能要求"队列为空"——等待音正是在首段合成期间才需要
     if (this.port.userInputOpen() || this.queue.hasSentAudio) return;
     if (plan.segments.some((segment) => segment.sentSamples > 0)) return;
-    const frames = this.fillers.pickFrames(this.profileId, emotionToFillerCategory(this.emotion));
+    const frames = this.fillers.pickFrames(plan.profile.id, emotionToFillerCategory(plan.profile.defaultEmotion));
     if (!frames || frames.length === 0) return;
     const filler = plan.insertFiller({ ttsScript: '', direction: null });
     const attemptId = newAttemptId();

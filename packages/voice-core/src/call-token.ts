@@ -11,6 +11,7 @@ export interface CallTokenPayload {
   callId: string;
   conversationId: string | null;
   voiceProfileId: string;
+  followDefaultVoice?: boolean;
   expiresAtMs: number;
   /** 建呼时冻结的识别热词（来自宿主的既有个人词源；只是识别提示） */
   hotwords?: string[];
@@ -21,6 +22,7 @@ export interface VerifiedCallToken {
   callId: string;
   conversationId: string | null;
   voiceProfileId: string;
+  followDefaultVoice?: boolean;
   hotwords?: string[];
   expiresAt: string;
 }
@@ -46,12 +48,13 @@ export class CallTokenStore {
     callId: string,
     conversationId: string | null,
     voiceProfileId: string,
-    hotwords?: string[]
+    hotwords?: string[],
+    followDefaultVoice = false
   ): { token: string; expiresAt: string } {
     this.sweep();
     const token = randomBytes(24).toString('base64url');
     const expiresAtMs = Date.now() + this.ttlSeconds * 1000;
-    this.tokens.set(token, { callId, conversationId, voiceProfileId, expiresAtMs, ...(hotwords?.length ? { hotwords } : {}) });
+    this.tokens.set(token, { callId, conversationId, voiceProfileId, expiresAtMs, ...(followDefaultVoice ? { followDefaultVoice } : {}), ...(hotwords?.length ? { hotwords } : {}) });
     return { token, expiresAt: new Date(expiresAtMs).toISOString() };
   }
 

@@ -48,7 +48,7 @@ describe('Siren 本地 Qwen3-ASR', () => {
       });
       stream.feed(wav.subarray(44));
       const final = await stream.end();
-      expect(start).toEqual({ language: 'zh-CN', hotwords: ['麦当劳'] });
+      expect(start).toEqual({ language: 'zh-CN', hotwords: [] });
       expect(snapshots).toEqual([
         [{ key: 'utterance', text: '去刺', definite: false }],
         [{ key: 'utterance', text: '去吃麦当劳', definite: false }],

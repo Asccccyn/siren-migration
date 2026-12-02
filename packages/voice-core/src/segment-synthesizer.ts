@@ -9,12 +9,13 @@
  * - 真取消（明确舍弃/挂断）传到 provider，取消中的任务在真正退出前不结束。
  */
 import { CoreBridgeError } from '@siren/core-bridge';
-import type { ServerWsMessage, TtsCompleteness, TtsProvider, TtsRequest, VoiceProfile, VoiceStyle } from '@siren/contracts';
+import type { ServerWsMessage, TtsCompleteness, TtsProvider, TtsRequest } from '@siren/contracts';
 import { ProviderError, REALTIME_OUTPUT_SAMPLE_RATE } from '@siren/contracts';
 import { Pcm16Framer, pcmDurationMs } from '@siren/audio';
 import { errorFields, type LatencyTracker, type Logger } from '@siren/telemetry';
 import type { SirenConfig } from './config.ts';
 import type { CallOutputQueue, OutputSegment, PcmFrameHeader, ResponsePlan } from './output-plan.ts';
+import { resolveStyle } from './emotion.ts';
 import { newAttemptId } from './output-plan.ts';
 
 export interface SegmentSynthesizerPort {
@@ -31,8 +32,6 @@ export interface SegmentSynthesizerPort {
 
 export interface SegmentSynthesizerDeps {
   callId: string;
-  profile: VoiceProfile;
-  style: VoiceStyle;
   tts: TtsProvider;
   /** 本通话片段的合成入口：由宿主传入（内部走统一 TTS 调度与推理槽） */
   synthesize: (callId: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<void>) => Promise<void>;
@@ -236,11 +235,11 @@ export class SegmentSynthesizer {
     const request: TtsRequest = {
       text: segment.text,
       ...(segment.ttsScript !== null && segment.ttsScript !== segment.text ? { ttsScript: segment.ttsScript } : {}),
-      profile: this.deps.profile,
-      style: segment.direction ? { ...this.deps.style, direction: segment.direction } : this.deps.style,
+      profile: plan.profile,
+      style: resolveStyle(plan.profile, { direction: segment.direction ?? undefined }),
       format: 'pcm',
       sampleRate: REALTIME_OUTPUT_SAMPLE_RATE,
-      language: this.deps.profile.language
+      language: plan.profile.language
     };
     const maxAudioMs = this.deps.output.segmentMaxAudioMs;
     await this.deps.synthesize(this.deps.callId, signal, async (runSignal) => {

@@ -140,15 +140,16 @@ export class CallTurnRecorder {
     }
     if (chunks.length === 0) return Promise.resolve(null);
     const completeness = complete ? 'complete' : 'partial';
-    return this.saveAudio(plan.responseId, chunks, sampleRate, 'assistant', text, completeness === 'complete' ? spoken.join('') : null, completeness);
+    return this.saveAudio(plan.responseId, chunks, sampleRate, 'assistant', text, completeness === 'complete' ? spoken.join('') : null, completeness, plan.profile);
   }
 
   private async saveAudio(
     turnId: string, chunks: Buffer[], sampleRate: number, direction: VoiceDirection,
-    text: string | null, transcript: string | null, completeness: 'complete' | 'partial' | null
+    text: string | null, transcript: string | null, completeness: 'complete' | 'partial' | null, replyProfile?: VoiceProfile
   ): Promise<string | null> {
     const audio = this.audio;
     if (!audio || chunks.length === 0) return null;
+    const profile = replyProfile ?? audio.profile;
     const messageId = 'call-' + audio.callId + '-t' + turnId.slice(-12) + (direction === 'user' ? '-u' : '-r');
     const previous = audio.assetsRepo.findByMessageId(messageId);
     if (previous) return previous.id;
@@ -160,12 +161,12 @@ export class CallTurnRecorder {
       const result = audio.assetsRepo.insert({
         id: assetId, conversationId: audio.conversationId, messageId,
         callId: audio.callId, turnId, direction,
-        voiceProfile: audio.profile.id, provider: direction === 'assistant' ? audio.profile.provider : 'call', providerVoiceId: direction === 'assistant' ? audio.profile.voiceId || null : null,
+        voiceProfile: profile.id, provider: direction === 'assistant' ? profile.provider : 'call', providerVoiceId: direction === 'assistant' ? profile.voiceId || null : null,
         audioFormat: 'wav', sampleRate, durationMs: pcmDurationMs(wav.length - 44, sampleRate),
-        language: audio.profile.language, emotion: null, text, ttsScript: null, transcript,
+        language: profile.language, emotion: null, text, ttsScript: null, transcript,
         objectKey, checksum: null, completeness: completeness ?? undefined,
         modelRevision: direction === 'assistant' ? audio.modelRevision : null,
-        profileVersion: direction === 'assistant' ? audio.profile.version ?? null : null,
+        profileVersion: direction === 'assistant' ? profile.version ?? null : null,
         expression: null,
         createdAt: Date.now()
       });

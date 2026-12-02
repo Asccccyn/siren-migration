@@ -15,11 +15,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CoreBridge, CoreCallTrigger, CorePlaybackReport, CoreTurnInput } from '@siren/core-bridge';
 import { CoreBridgeError } from '@siren/core-bridge';
-import type { CallSegmentPlayback, ModelExecState, ServerWsMessage, VoiceProfile, VoiceStyle } from '@siren/contracts';
+import type { CallSegmentPlayback, ModelExecState, ServerWsMessage, VoiceProfile } from '@siren/contracts';
 import type { TtsProvider } from '@siren/contracts';
 import { errorFields, LatencyTracker, type Logger } from '@siren/telemetry';
 import type { SirenConfig } from './config.ts';
-import { resolveStyle } from './emotion.ts';
 import type { FillerManager } from './filler-manager.ts';
 import { FillerGate } from './filler-gate.ts';
 import { CallOutputQueue, ResponsePlan, segmentAudioMs, type PcmFrameHeader } from './output-plan.ts';
@@ -49,7 +48,7 @@ export interface OutputEnginePort {
 export interface OutputEngineDeps {
   callId: string;
   conversationId: string | null;
-  profile: VoiceProfile;
+  replyProfile: () => VoiceProfile;
   tts: TtsProvider;
   core: CoreBridge;
   /** 本通话片段的合成入口：由宿主传入（内部走统一 TTS 调度与推理槽） */
@@ -79,7 +78,6 @@ export class OutputEngine {
   private readonly settledReports: CorePlaybackReport[] = [];
   /** 记录已上报给宿主的播放摘要指纹（仅在状态变化时上报，避免重复注入同一旧状态） */
   private readonly lastReportedPlaybackSig = new Map<string, string>();
-  private readonly style: VoiceStyle;
   private active = true;
   private readonly receipts: PlaybackReceipts;
   private readonly synth: SegmentSynthesizer;
@@ -87,7 +85,6 @@ export class OutputEngine {
 
   constructor(private readonly deps: OutputEngineDeps) {
     this.log = deps.logger.child({ component: 'output-engine', call_id: deps.callId });
-    this.style = resolveStyle(deps.profile);
     this.receipts = new PlaybackReceipts(this.log, this.queue, deps.realtime.playbackNoProgressMs, (segment, remainingMs) => {
       if (segment.kind === 'content' && segment.playback.state === 'drained') this.lastDrainedText = segment.text;
       // 片段已有播放终态：把该片段剩余未播时长从未播水位里扣除（不与 progress 重复扣减）
@@ -95,8 +92,6 @@ export class OutputEngine {
     }, (plan) => this.settlePlan(plan));
     this.synth = new SegmentSynthesizer({
       callId: deps.callId,
-      profile: deps.profile,
-      style: this.style,
       tts: deps.tts,
       synthesize: deps.synthesize,
       output: deps.realtime.output,
@@ -113,7 +108,7 @@ export class OutputEngine {
         onSegmentSettled: (plan) => this.settlePlan(plan)
       }
     });
-    this.fillerGate = new FillerGate(this.log, deps.fillers, deps.fillerDelayMs, this.queue, deps.profile.id, this.style.emotion, {
+    this.fillerGate = new FillerGate(this.log, deps.fillers, deps.fillerDelayMs, this.queue, {
       isActive: () => this.active,
       userInputOpen: () => deps.port.userInputOpen(),
       sendJson: (message) => deps.port.sendJson(message),
@@ -252,8 +247,8 @@ export class OutputEngine {
    * 为一次已提交的用户话轮（或程序触发的通话话轮）读取模型流并生成输出计划。
    * 模型流结束（或失败）即返回，不等待合成与播放。
    */
-  startResponse(params: { turnId: string; userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; degradedAsrReason?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): ResponsePlan {
-    const plan = new ResponsePlan(params.turnId);
+  startResponse(params: { turnId: string; userText: string; audioRef?: string; audioDurationMs?: number; environment?: CoreTurnInput['environment']; degradedAsr?: boolean; degradedAsrReason?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): ResponsePlan {
+    const plan = new ResponsePlan(params.turnId, this.deps.replyProfile);
     this.queue.add(plan);
     this.metrics.set(params.turnId, params.metrics);
     const reader: Reader = { controller: new AbortController(), settlePromise: Promise.resolve() };
@@ -266,7 +261,7 @@ export class OutputEngine {
     return plan;
   }
 
-  private async readModelStream(plan: ResponsePlan, turnId: string, params: { userText: string; audioRef?: string; audioDurationMs?: number; degradedAsr?: boolean; degradedAsrReason?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): Promise<void> {
+  private async readModelStream(plan: ResponsePlan, turnId: string, params: { userText: string; audioRef?: string; audioDurationMs?: number; environment?: CoreTurnInput['environment']; degradedAsr?: boolean; degradedAsrReason?: string; trigger?: CoreCallTrigger; metrics: LatencyTracker }): Promise<void> {
     const { realtime } = this.deps;
     const splitter = new SentenceSplitter({ softChars: realtime.segments.softChars, maxChars: realtime.segments.maxChars });
     const input: CoreTurnInput = {
@@ -275,6 +270,7 @@ export class OutputEngine {
       turnId: turnId,
       text: params.userText,
       modality: 'voice_call',
+      ...(params.environment ? { environment: params.environment } : {}),
       ...(params.audioRef ? { audioRef: params.audioRef } : {}),
       ...(typeof params.audioDurationMs === 'number' && Number.isFinite(params.audioDurationMs) ? { audioDurationMs: Math.round(params.audioDurationMs) } : {}),
       ...(params.degradedAsr ? { degradedAsr: true } : {}),
@@ -301,7 +297,7 @@ export class OutputEngine {
       // 模型文字结束不取消等待音：等待音要盖的是之后的首音延迟，由正文首音取消
       plan.close(received);
       this.deps.port.onModelState('finalizing', turnId);
-      this.deps.port.sendJson({ t: 'reply', response_id: turnId, text: received, emotion: this.style.emotion });
+      this.deps.port.sendJson({ t: 'reply', response_id: turnId, text: received, emotion: plan.profile.defaultEmotion });
     } catch (error) {
       if (cancelled()) return;
       // Core 中途失败：已收到的原文保真保留并下发；未成句的尾部不再合成，回复如实标记为截断
@@ -372,9 +368,9 @@ export class OutputEngine {
     const pieces = text.length > limit ? splitOverlongSegment(text, limit) : [text];
     for (const piece of pieces) {
       if (!this.active) return;
-      const spoken = this.deps.profile.provider === 'local' ? breezeSpeechText(piece, this.style.direction || this.deps.profile.defaultDirection) : piece;
+      const spoken = plan.profile.provider === 'local' ? breezeSpeechText(piece, plan.profile.defaultDirection) : piece;
       const script = normalizeTtsScript(spoken);
-      if (script.ttsScript.length === 0) {
+      if (!script.ttsScript || (plan.profile.provider === 'local' && !/[\p{L}\p{N}]/u.test(script.ttsScript))) {
         this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: piece.length });
         continue;
       }

@@ -301,6 +301,9 @@ describe('EnvironmentObserver 窗口覆盖、短事件保留与生命周期', ()
     observer.onAudio(Buffer.alloc(32000), { fromPos: 0, toPos: 16000 }, baseNow);
     await observer.settled();
     expect(observed).toHaveLength(1);
+    expect((await observer.forSpeech(0, 3200))?.events.some(event => event.class === 'meow')).toBe(false);
+    expect((await observer.forSpeech(6000, 8000))?.events.some(event => event.class === 'meow')).toBe(true);
+    expect(await observer.forSpeech(17000, 18000)).toBeUndefined();
     const firstMeow = observed[0]!.events.find((e) => e.class === 'meow');
     expect(firstMeow).toBeDefined();
     expect(firstMeow!.at).toBe(new Date(baseNow + 350).toISOString()); // 事件发生时间，不是汇总时间

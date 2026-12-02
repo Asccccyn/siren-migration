@@ -84,7 +84,7 @@ export function buildProviders(config: SirenConfig, logger?: Logger): ProviderBu
   let asr: AsrProvider;
   let asrName = config.providers.asr;
   const localAsr = asrName === 'local' || config.providers.asrBatch === 'local'
-    ? new LocalAsrProvider(config.localAsrUrl, config.realtime.asr.connectTimeoutMs)
+    ? new LocalAsrProvider(config.localAsrUrl, config.realtime.asr.connectTimeoutMs, config.localAsrHotwords)
     : null;
   let asrEngineModel: string | null = null;
   const volcAsrReady = Boolean((config.volc.appId && config.volc.accessToken) || config.volc.apiKey);
