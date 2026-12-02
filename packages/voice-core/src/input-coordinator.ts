@@ -246,6 +246,7 @@ export class InputCoordinator {
   onVoice(inputId: string | null, voiced: boolean, pos: number): void {
     const resolvedId = inputId ? (this.aliasedInputIds.get(inputId) ?? inputId) : null;
     if (this.turn && resolvedId === this.turn.inputId) {
+      if (!voiced) this.host.environment?.triggerEarly('speech_pause');
       this.turn.onVoice(voiced, pos, Date.now());
       return;
     }

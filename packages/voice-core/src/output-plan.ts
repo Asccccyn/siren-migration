@@ -84,7 +84,11 @@ export class ResponsePlan {
 
   /** Freeze the voice when this reply first needs audio, including any filler. */
   get profile(): VoiceProfile {
-    return this.selectedVoice ??= this.currentVoice();
+    return this.selectedVoice ?? this.currentVoice();
+  }
+
+  bindVoice(profile: VoiceProfile): void {
+    this.selectedVoice ??= profile;
   }
 
   addSegment(text: string, kind: 'filler' | 'content', script: { ttsScript: string; direction: string | null }): OutputSegment {

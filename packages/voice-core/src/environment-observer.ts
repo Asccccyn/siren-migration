@@ -123,13 +123,15 @@ export class EnvironmentObserver {
   /** Attach acoustic evidence only to the admitted speech interval in this capture.
    * A late analysis never opens another turn or holds up dialogue indefinitely. */
   async forSpeech(from: number, to: number): Promise<EnvironmentObservation | undefined> {
-    if (this.closed || this.paused || !this.available || to <= from) return;
+    if (this.closed || this.paused || !this.available || to <= from || from >= this.position) return;
     const generation = this.generation;
-    this.triggerEarly('admitted_speech');
-    if (this.inflight) {
+    const covered = this.latest && Date.parse(this.latest.observation.expires_at) > Date.now()
+      && this.latest.from <= from && this.latest.to >= to;
+    if (!covered) this.triggerEarly('admitted_speech');
+    if (!covered && this.inflight) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([this.inflight, new Promise<void>(resolve => { timer = setTimeout(resolve, 300); })]);
+        await Promise.race([this.inflight, new Promise<void>(resolve => { timer = setTimeout(resolve, 600); })]);
       } finally { clearTimeout(timer); }
     }
     const latest = this.latest;

@@ -368,12 +368,14 @@ export class OutputEngine {
     const pieces = text.length > limit ? splitOverlongSegment(text, limit) : [text];
     for (const piece of pieces) {
       if (!this.active) return;
-      const spoken = plan.profile.provider === 'local' ? breezeSpeechText(piece, plan.profile.defaultDirection) : piece;
+      const profile = plan.profile;
+      const spoken = profile.provider === 'local' ? breezeSpeechText(piece, profile.defaultDirection) : piece;
       const script = normalizeTtsScript(spoken);
-      if (!script.ttsScript || (plan.profile.provider === 'local' && !/[\p{L}\p{N}]/u.test(script.ttsScript))) {
+      if (!script.ttsScript || (profile.provider === 'local' && !/[\p{L}\p{N}]/u.test(script.ttsScript))) {
         this.log.info('segment_unspeakable_skipped', { response_id: plan.responseId, len: piece.length });
         continue;
       }
+      plan.bindVoice(profile);
       const maxStagedChars = this.deps.realtime.segments.maxStagedChars ?? 120_000;
       const remainingChars = Math.max(0, maxStagedChars - this.queue.totalStagedChars);
       const wasOverflow = plan.stagedOverflow;

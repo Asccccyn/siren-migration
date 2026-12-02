@@ -32,8 +32,9 @@ it.each([false, true])('resolves the call voice per spoken reply and archives it
       async cancel() {},
       async *streamReply(input) {
         if (input.trigger) return;
+        yield { text: '……' };
         if (!replies++) await pick('second');
-        yield { text: '……我在。你说。' };
+        yield { text: '我在。你说。' };
       },
     }, ttsScheduler: unlimitedScheduler(), logger: silentLogger, eventNotifier: null,
     fillers: new FillerManager('/unused', false, silentLogger), profiles: registry,

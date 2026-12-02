@@ -68,8 +68,10 @@ export class FillerGate {
     // 注意不能要求"队列为空"——等待音正是在首段合成期间才需要
     if (this.port.userInputOpen() || this.queue.hasSentAudio) return;
     if (plan.segments.some((segment) => segment.sentSamples > 0)) return;
-    const frames = this.fillers.pickFrames(plan.profile.id, emotionToFillerCategory(plan.profile.defaultEmotion));
+    const profile = plan.profile;
+    const frames = this.fillers.pickFrames(profile.id, emotionToFillerCategory(profile.defaultEmotion));
     if (!frames || frames.length === 0) return;
+    plan.bindVoice(profile);
     const filler = plan.insertFiller({ ttsScript: '', direction: null });
     const attemptId = newAttemptId();
     filler.state = 'sent';
