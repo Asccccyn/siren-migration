@@ -26,6 +26,7 @@ export interface EnvironmentAnalysisResult {
   events: EnvironmentAnalysisEvent[];
   method?: string;
   modelVersion?: string;
+  /** True only on verified source purge; false means purge is not confirmed. */
   rawAudioPurged?: boolean;
 }
 

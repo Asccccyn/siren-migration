@@ -4,7 +4,8 @@
  * - POST /v1/analyses 携带稳定 idempotency_key 与按 (callId, captureId) 隔离的 scope_key；
  * - 挂断/静音触发 signal.abort 时，即使尚未收到 analysis_id，也立即调用 /v1/analyses:cancel-by-key
  *   （带 purge_temporary=true）贯穿 O 真实任务并清理临时原音与解码变体，且等待清理完成；
- * - 正常消费完结果（或异常/超时）后，在 finally 立即删除该临时音频资产，绝不留下长期原音或变体。
+ * - 正常消费完结果（或异常/超时）后立即发起清理；只有正本可核实的终态才报告已清理，
+ *   未确认结果沿原键补查并由 O 的短期资产恢复/清扫机制收口。
  */
 import { buildWav } from '@siren/audio';
 import type { EnvironmentAnalysisEvent, EnvironmentAnalysisResult, EnvironmentAnalyzer } from './environment-observer.ts';
@@ -24,6 +25,8 @@ export interface OidoEnvironmentAdapterConfig {
 interface OidoIngestResponse {
   audio_id?: string;
 }
+
+type TemporaryAudioState = 'purged' | 'cancelled_before_ingest' | 'pending_cleanup' | 'retained' | 'not_temporary' | 'unknown' | 'unsupported';
 
 interface OidoEnvironmentResponse {
   analysis_id?: string;
@@ -64,13 +67,24 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
 
     let ingestedAudioId: string | null = null;
     let createdAnalysisId: string | null = null;
-    let cancelPromise: Promise<void> | null = null;
+    let cancelPromise: Promise<TemporaryAudioState> | null = null;
 
-    const cancelAndPurge = (): Promise<void> => {
-      if (cancelPromise) return cancelPromise;
-      cancelPromise = (async () => {
-        // 即使尚未拿到 analysis_id，也可凭稳定 idempotency_key + audio_ref 原子取消 O 排队/在途任务并删临时资产
-        const byKeyRes = await doFetch(`${baseUrl}/v1/analyses:cancel-by-key`, {
+    const deleteTempAudio = async (): Promise<boolean> => {
+      if (!ingestedAudioId) return false;
+      const response = await doFetch(`${baseUrl}/v1/audio/${encodeURIComponent(ingestedAudioId)}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${cfg.token}` },
+        signal: AbortSignal.timeout(2000)
+      }).catch(() => null);
+      if (!response?.ok) return false;
+      const receipt = await response.json().catch(() => null) as {audio_id?: string; lifecycle?: string} | null;
+      return receipt?.audio_id === ingestedAudioId && (receipt.lifecycle === 'tombstoned' || receipt.lifecycle === 'already_gone');
+    };
+
+    const cancelByKey = async (): Promise<TemporaryAudioState> => {
+      // The original reference also covers an upload whose response (or final
+      // metadata commit) has not arrived. The O owner persists that fact.
+      const byKeyRes = await doFetch(`${baseUrl}/v1/analyses:cancel-by-key`, {
           method: 'POST',
           headers: {
             authorization: `Bearer ${cfg.token}`,
@@ -83,9 +97,24 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
             purge_temporary: true
           }),
           signal: AbortSignal.timeout(2500)
-        }).catch(() => null);
-        // 兼容旧 O 路由（无 cancel-by-key 时退回 analysis_id cancel + delete audio）
-        if (!byKeyRes || byKeyRes.status === 404) {
+      }).catch(() => null);
+      if (byKeyRes?.status === 404) return 'unsupported';
+      if (!byKeyRes?.ok) return 'unknown';
+      const receipt = await byKeyRes.json().catch(() => null) as {temporary_audio_state?: TemporaryAudioState} | null;
+      const state = receipt?.temporary_audio_state;
+      return state && ['purged','cancelled_before_ingest','pending_cleanup','retained','not_temporary'].includes(state) ? state : 'unknown';
+    };
+
+    const cancelAndPurge = (): Promise<TemporaryAudioState> => {
+      if (cancelPromise) return cancelPromise;
+      cancelPromise = (async () => {
+        let state = await cancelByKey();
+        // A lost acknowledgement or pending cleanup is not a terminal
+        // success. Reconfirm once using exactly the original operation/ref.
+        if (state === 'unknown' || state === 'pending_cleanup') state = await cancelByKey();
+        // Only an explicit old-route response permits the legacy fallback;
+        // don't turn an unknown key cancellation into whole-asset deletion.
+        if (state === 'unsupported') {
           if (createdAnalysisId) {
             await doFetch(`${baseUrl}/v1/analyses/${encodeURIComponent(createdAnalysisId)}/cancel`, {
               method: 'POST',
@@ -93,25 +122,11 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
               signal: AbortSignal.timeout(2000)
             }).catch(() => undefined);
           }
-          if (ingestedAudioId) {
-            await doFetch(`${baseUrl}/v1/audio/${encodeURIComponent(ingestedAudioId)}`, {
-              method: 'DELETE',
-              headers: { authorization: `Bearer ${cfg.token}` },
-              signal: AbortSignal.timeout(2000)
-            }).catch(() => undefined);
-          }
+          return await deleteTempAudio() ? 'purged' : 'unknown';
         }
+        return state;
       })();
       return cancelPromise;
-    };
-
-    const deleteTempAudio = async (): Promise<void> => {
-      if (!ingestedAudioId) return;
-      await doFetch(`${baseUrl}/v1/audio/${encodeURIComponent(ingestedAudioId)}`, {
-        method: 'DELETE',
-        headers: { authorization: `Bearer ${cfg.token}` },
-        signal: AbortSignal.timeout(2000)
-      }).catch(() => undefined);
     };
 
     const onAbort = (): void => {
@@ -188,20 +203,18 @@ export function createOidoEnvironmentAnalyzer(cfg: OidoEnvironmentAdapterConfig)
       }
       // 正常消费完结果：立即删除短期环境资产与解码变体，绝不落成长期资产；
       // O 侧独立保留 TTL 内的无原音证据摘要，同时把方法/模型版本完整交付给 S/E（R09）
-      await deleteTempAudio();
+      const rawAudioPurged = await deleteTempAudio() || await cancelAndPurge() === 'purged';
       return {
         analysisId: createdAnalysisId,
         events,
         ...(typeof body.environment.method === 'string' && body.environment.method ? { method: body.environment.method } : {}),
         ...(typeof body.environment.model_version === 'string' && body.environment.model_version ? { modelVersion: body.environment.model_version } : {}),
-        rawAudioPurged: true
+        // False means the purge was not confirmed; O's persisted deletion
+        // intent/temporary retention sweeper owns recovery of any remainder.
+        rawAudioPurged
       };
     } catch (error) {
-      if (signal.aborted || mergedSignal.aborted) {
-        await cancelAndPurge();
-      } else {
-        await deleteTempAudio();
-      }
+      await cancelAndPurge();
       throw error;
     } finally {
       signal.removeEventListener('abort', onAbort);
