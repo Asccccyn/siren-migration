@@ -12,6 +12,7 @@
  * 本文件负责模型流读取与回复计划的收口；片段合成调度、播放回执投影、等待音门禁
  * 分别在 SegmentSynthesizer、PlaybackReceipts、FillerGate。
  */
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CoreBridge, CoreCallTrigger, CorePlaybackReport, CoreTurnInput } from '@siren/core-bridge';
 import { CoreBridgeError } from '@siren/core-bridge';
 import type { CallSegmentPlayback, ModelExecState, ServerWsMessage, VoiceProfile, VoiceStyle } from '@siren/contracts';
@@ -330,8 +331,9 @@ export class OutputEngine {
 
   /** 请求可能根本没到宿主（连接失败）时按同一幂等键（turn_id）重试，不换新话轮 */
   private async readWithRetry(input: CoreTurnInput, turnId: string, onDelta: (text: string) => Promise<void>): Promise<void> {
+    const signal = this.readers.get(turnId)?.controller.signal;
     let receivedAny = false;
-    for (let attempt = 1; ; attempt++) {
+    for (let attempt = 1; this.active && !signal?.aborted; attempt++) {
       try {
         for await (const delta of this.deps.core.streamReply(input, (admission) => {
           this.deps.port.onModelState('running', turnId);
@@ -342,11 +344,16 @@ export class OutputEngine {
         }
         return;
       } catch (error) {
-        if (!this.active || this.readers.get(turnId)?.controller.signal.aborted) return;
+        if (!this.active || signal?.aborted) return;
         const retryable = error instanceof CoreBridgeError && error.code === 'core_unreachable' && !receivedAny;
         if (retryable && attempt < 3) {
           this.log.warn('core_unreachable_retry', { turn_id: turnId, attempt });
-          await delay(attempt * 400);
+          try {
+            await delay(attempt * 400, undefined, { signal });
+          } catch (delayError) {
+            if (signal?.aborted) return;
+            throw delayError;
+          }
           continue;
         }
         throw error;
@@ -524,10 +531,6 @@ export class OutputEngine {
     this.queue.remove(plan.responseId);
     this.metrics.delete(plan.responseId);
   }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function splitOverlongSegment(text: string, limit: number): string[] {
