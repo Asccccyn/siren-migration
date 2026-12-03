@@ -3,7 +3,7 @@
  * 禁止 MCP、REST 各自实现一套语音逻辑。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { pcmDurationMs } from '@siren/audio';
+import { buildWav, pcmDurationMs } from '@siren/audio';
 import type {
   AsrProvider,
   AudioFormat,
@@ -434,11 +434,21 @@ export class VoiceService {
     const raw = (request.ttsScript ?? request.text).trim();
     const maxChars = Math.max(1, this.deps.config.realtime.output.segmentMaxInputChars);
     if (this.deps.asyncTtsName !== 'local' || raw.length <= maxChars) {
-      return this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) => this.deps.asyncTts.synthesize(request, runSignal));
+      const single = await this.deps.ttsScheduler.run(
+        { source: 'voice_message' },
+        signal,
+        (runSignal) => this.deps.asyncTts.synthesize(request, runSignal)
+      );
+      return packageSpeechAudio(single, request.format);
     }
     const pieces = segmentLongSpeechText(raw, this.deps.config.realtime.segments.softChars, maxChars);
     if (pieces.length <= 1) {
-      return this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) => this.deps.asyncTts.synthesize(request, runSignal));
+      const single = await this.deps.ttsScheduler.run(
+        { source: 'voice_message' },
+        signal,
+        (runSignal) => this.deps.asyncTts.synthesize(request, runSignal)
+      );
+      return packageSpeechAudio(single, request.format);
     }
     const buffers: Buffer[] = [];
     let sampleRate = request.sampleRate ?? 24000;
@@ -447,7 +457,7 @@ export class VoiceService {
     for (const piece of pieces) {
       signal?.throwIfAborted();
       const part = await this.deps.ttsScheduler.run({ source: 'voice_message' }, signal, (runSignal) =>
-        this.deps.asyncTts.synthesize({ ...request, text: piece, ttsScript: piece }, runSignal)
+        this.deps.asyncTts.synthesize({ ...request, text: piece, ttsScript: piece, format: 'pcm' }, runSignal)
       );
       if (part.audio.length > 0) buffers.push(part.audio);
       sampleRate = part.sampleRate;
@@ -457,13 +467,14 @@ export class VoiceService {
       else if (c === 'unconfirmed' && completeness === 'complete') completeness = 'unconfirmed';
     }
     const audio = Buffer.concat(buffers);
-    return {
+    const combined: TtsAudioResult = {
       audio,
       format,
       sampleRate,
       durationMs: format === 'pcm' ? pcmDurationMs(audio.length, sampleRate) : Math.round((audio.length / 16000) * 1000),
       completeness
     };
+    return packageSpeechAudio(combined, request.format);
   }
 
   protected resolveProfile(voiceProfileId?: string): VoiceProfile {
@@ -478,6 +489,16 @@ export class VoiceService {
     const audioUrl = await this.deps.store.signedUrl(record.objectKey, this.deps.config.signedUrlTtlS);
     return { ...record, audioUrl };
   }
+}
+
+function packageSpeechAudio(result: TtsAudioResult, requestedFormat: AudioFormat): TtsAudioResult {
+  if (result.format !== 'pcm' || requestedFormat === 'pcm') return result;
+  return {
+    ...result,
+    audio: buildWav(result.audio, result.sampleRate),
+    format: 'wav',
+    durationMs: pcmDurationMs(result.audio.length, result.sampleRate)
+  };
 }
 
 function segmentLongSpeechText(text: string, softChars: number, maxChars: number): string[] {

@@ -139,4 +139,93 @@ describe('synthesizeAudio（REST /v1/voice/synthesize 底层）', () => {
     expect(result.profile.id).toBe('main');
     expect(result.durationMs).toBeGreaterThan(0);
   });
+
+  it('local asyncTts 单段与多段异步语音条都输出单个标准 WAV 容器，且重放一致', async () => {
+    const bundle = buildTestVoice();
+    const { VoiceProfileRegistry, VoiceService } = await import('@siren/voice-core');
+    const profiles = new VoiceProfileRegistry();
+    profiles.loadSync([
+      {
+        id: 'local_main',
+        displayName: 'Local Main',
+        language: 'zh-CN',
+        provider: 'local',
+        voiceId: 'voice-local-1',
+        defaultEmotion: 'warm',
+        defaultSpeed: 1,
+        recipe: {
+          kind: 'design',
+          seed: 42,
+          description: '温和男声',
+          referenceText: '参考句',
+          referenceAssetId: 'ref-1',
+          modelRevision: 'test-v1'
+        }
+      }
+    ]);
+    const piecePcm = Buffer.alloc(4800, 0x22); // 100ms @ 24kHz PCM16 mono
+    const requestedFormats: string[] = [];
+    const config = testConfig();
+    config.realtime.output.segmentMaxInputChars = 10;
+    config.realtime.segments.softChars = 8;
+    const voice = new VoiceService({
+      config,
+      logger: silentLogger,
+      asr: new MockAsrProvider(),
+      asyncTts: {
+        synthesize: async (req) => {
+          requestedFormats.push(req.format);
+          if (req.format === 'pcm') {
+            return { audio: piecePcm, format: 'pcm', sampleRate: 24000, durationMs: 100, completeness: 'complete' };
+          }
+          const { buildWav } = await import('@siren/audio');
+          return { audio: buildWav(piecePcm, 24000), format: 'wav', sampleRate: 24000, durationMs: 100, completeness: 'complete' };
+        }
+      },
+      ttsScheduler: unlimitedScheduler(),
+      core: bundle.core,
+      store: bundle.store,
+      assetsRepo: bundle.assetsRepo,
+      sessionsRepo: bundle.sessionsRepo,
+      turnsRepo: bundle.turnsRepo,
+      profiles,
+      asrName: 'mock',
+      asyncTtsName: 'local'
+    });
+
+    // 单段
+    const shortRes = await voice.synthesizeWithOperation({
+      text: '我也想你。',
+      operationId: 'op-local-short',
+      voiceProfileId: 'local_main'
+    });
+    expect(shortRes.asset.audioFormat).toBe('wav');
+    expect(shortRes.audio.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(shortRes.audio.toString('ascii', 8, 12)).toBe('WAVE');
+    expect(shortRes.audio.length).toBe(44 + piecePcm.length);
+    expect(shortRes.asset.durationMs).toBe(100);
+    // 重放同 operation_id 不冲突
+    const shortReplay = await voice.synthesizeWithOperation({
+      text: '我也想你。',
+      operationId: 'op-local-short',
+      voiceProfileId: 'local_main'
+    });
+    expect(shortReplay.replayed).toBe(true);
+    expect(shortReplay.asset.audioFormat).toBe('wav');
+
+    // 多段拼接：各分片必须以 pcm 合成后再整体包一个 WAV 头
+    requestedFormats.length = 0;
+    const longRes = await voice.synthesizeWithOperation({
+      text: '第一段很长的话。第二段也很长的话。',
+      operationId: 'op-local-long',
+      voiceProfileId: 'local_main'
+    });
+    expect(requestedFormats.length).toBeGreaterThan(1);
+    expect(requestedFormats.every((f) => f === 'pcm')).toBe(true);
+    expect(longRes.asset.audioFormat).toBe('wav');
+    expect(longRes.audio.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(longRes.audio.toString('ascii', 8, 12)).toBe('WAVE');
+    expect(longRes.audio.length).toBe(44 + piecePcm.length * requestedFormats.length);
+    expect(longRes.asset.durationMs).toBe(100 * requestedFormats.length);
+  });
 });

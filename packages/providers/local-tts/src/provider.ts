@@ -95,8 +95,12 @@ export class LocalTtsProvider implements TtsProvider, VoiceDesignProvider {
       parts.push(chunk.audio);
       sampleRate = chunk.sampleRate;
     }
-    const audio = Buffer.concat(parts);
-    return { audio, format: 'pcm', sampleRate, durationMs: pcmDurationMs(audio.length, sampleRate), completeness };
+    const pcm = Buffer.concat(parts);
+    const durationMs = pcmDurationMs(pcm.length, sampleRate);
+    if (request.format === 'pcm') {
+      return { audio: pcm, format: 'pcm', sampleRate, durationMs, completeness };
+    }
+    return { audio: buildWav(pcm, sampleRate), format: 'wav', sampleRate, durationMs, completeness };
   }
 
   async *synthesizeStream(request: TtsRequest, signal?: AbortSignal): AsyncGenerator<PcmChunk> {

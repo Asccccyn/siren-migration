@@ -120,6 +120,15 @@ describe('LocalTtsProvider 协议与边界测试', () => {
     modeRef.finish = 'none';
     const r3 = await provider.synthesize({ text: '未知', profile: LOCAL_PROFILE, style: { emotion: 'warm' }, format: 'pcm' });
     expect(r3.completeness).toBe('unconfirmed');
+
+    // 4) 请求容器格式（mp3 / wav）→ 封装为标准 RIFF/WAVE，绝不返回裸 PCM
+    modeRef.finish = 'eos';
+    const rWav = await provider.synthesize({ text: '容器封装', profile: LOCAL_PROFILE, style: { emotion: 'warm' }, format: 'mp3' });
+    expect(rWav.format).toBe('wav');
+    expect(rWav.completeness).toBe('complete');
+    expect(rWav.audio.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(rWav.audio.toString('ascii', 8, 12)).toBe('WAVE');
+    expect(rWav.audio.subarray(44)).toEqual(Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]));
   });
 
   it('slows the same voice without transposing it and emits PCM before EOS', async () => {
