@@ -7,9 +7,11 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { CoreBridge, CoreTurnInput } from '@siren/core-bridge';
-import { FillerManager, loadConfig, ProactiveGate } from '@siren/voice-core';
+import { connectV3 } from './helpers.ts';
+import { HttpCoreBridge, type CoreBridge, type CoreTurnInput } from '@siren/core-bridge';
+import { FillerManager, ProactiveGate } from '@siren/voice-core';
 import {
+  MultiAsr,
   ScriptedTts,
   deferred,
   destroyRigSessions,
@@ -136,27 +138,37 @@ describe('真取消与挂断（A10、A11）', () => {
 });
 
 describe('通话内主动发言门禁（A13）', () => {
-  it('uses a full minute of uninterrupted quiet and offers only once until the next user turn', () => {
+  it('静默提醒按 1、5、10、15、20 分钟递延，同一机会只发一次', () => {
     vi.useFakeTimers();
-    const gate = new ProactiveGate(loadConfig({}).realtime.proactiveIdleMs);
-    const opportunity = vi.fn();
-    gate.onOpportunity = opportunity;
+    const gate = new ProactiveGate();
+    const ids: string[] = [];
+    gate.onOpportunity = (id) => ids.push(id);
     const quiet = { callActive: true, userInputOpen: false, modelBusy: false, outputEmpty: true, muted: false, ending: false };
     try {
-      gate.markOpeningConsumed();
-      gate.noteUserActivity();
+      for (const minutes of [1, 5, 10, 15, 20]) {
+        const before = ids.length;
+        gate.update(quiet);
+        vi.advanceTimersByTime(minutes * 60_000 - 1);
+        gate.update(quiet);
+        expect(ids).toHaveLength(before);
+        vi.advanceTimersByTime(1);
+        expect(ids).toHaveLength(before + 1);
+        gate.update(quiet);
+        vi.advanceTimersByTime(60_000);
+        expect(ids).toHaveLength(before + 1);
+        gate.settleOpportunity(ids[before], true);
+      }
+      expect(new Set(ids).size).toBe(ids.length);
+      gate.update(quiet);
+      vi.advanceTimersByTime(25 * 60_000);
+      const outstanding = ids.at(-1)!;
+      gate.noteSpeech();
+      gate.settleOpportunity(outstanding, true); // 她开口后才返回的旧决定
       gate.update(quiet);
       vi.advanceTimersByTime(59_999);
-      expect(opportunity).not.toHaveBeenCalled();
-      gate.update({ ...quiet, userInputOpen: true });
-      gate.noteUserActivity();
-      gate.update(quiet);
-      vi.advanceTimersByTime(59_999);
-      expect(opportunity).not.toHaveBeenCalled();
+      expect(ids).toHaveLength(6);
       vi.advanceTimersByTime(1);
-      expect(opportunity).toHaveBeenCalledOnce();
-      vi.advanceTimersByTime(60_000);
-      expect(opportunity).toHaveBeenCalledOnce();
+      expect(ids).toHaveLength(7);
     } finally {
       gate.destroy();
       vi.useRealTimers();
@@ -175,23 +187,99 @@ describe('通话内主动发言门禁（A13）', () => {
     expect(row.outcome).toBe('completed');
   });
 
-  it('接通开场占用初始机会；她在说话/旧音频未播完时没有机会；一轮结束后合格空闲才给一次，且不自聊循环', async () => {
-    const { client, core, h } = setup({ reply: '一句。', config: { PROACTIVE_IDLE_MS: '150' } });
-    await client.connect();
-    await until(() => framesOf(h, 'output_end').length >= 1, 4000, 'opening settled');
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(core.inputs.filter((input) => input.trigger?.kind === 'proactive_opportunity')).toHaveLength(0);
-    const id = await say(client, 'in_1');
-    await until(() => framesOf(h, 'segment_end').some((frame) => frame.response_id === id), 4000, 'reply sent');
-    // 回复还没播完：没有机会
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(core.inputs.filter((input) => input.trigger?.kind === 'proactive_opportunity')).toHaveLength(0);
-    await client.drainResponse(id);
-    await until(() => core.inputs.some((input) => input.trigger?.kind === 'proactive_opportunity'), 4000, 'one opportunity after qualified idle');
-    // 模型自己说完（这里开场式机会不带正文）之后：不会再给第二次
-    await until(() => framesOf(h, 'output_end').length >= 2, 4000, 'proactive turn settled');
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    expect(core.inputs.filter((input) => input.trigger?.kind === 'proactive_opportunity')).toHaveLength(1);
+  it('静默提醒从开场结束后计时，char的回复播完或乔乔说话都恢复一分钟', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const archive = deferred<void>();
+    const { client, core, h } = setup({
+      withEvents: false,
+      asr: new MultiAsr(['我说完了。'], [['我说完了。']]),
+      tts: new ScriptedTts(),
+      userAudioStore: { put: async (key) => { if (key.endsWith('/audio.wav')) await archive.promise; } },
+      config: { PLAYBACK_NO_PROGRESS_MS: '600000' }
+    });
+    const reminders = () => core.inputs.filter((input) => input.trigger?.kind === 'proactive_opportunity');
+    core.replyFor = (input) => input.trigger?.kind === 'proactive_opportunity' && reminders().length === 2 ? '我在。' : '';
+    try {
+      await connectV3(h);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(core.inputs.map((input) => input.trigger?.kind)).toEqual(['call_opening']);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reminders()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(299_999);
+      expect(reminders()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reminders()).toHaveLength(2);
+
+      // 第二次他开口。客户端尚未确认播完，即使超过一分钟也不提问。
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(reminders()).toHaveLength(2);
+      const segment = framesOf(h, 'segment_end').find((f) => f.response_id === reminders()[1].turnId)!;
+      client.drain(String(segment.response_id), String(segment.segment_id), String(segment.attempt_id), Number(segment.total_samples));
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reminders()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reminders()).toHaveLength(3);
+
+      // 第三次他选择安静，她在五分钟等待期中说话，这轮即使没有有声回复也会重置。
+      await vi.advanceTimersByTimeAsync(299_000);
+      client.startInput('in_again');
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(reminders()).toHaveLength(3);
+      await client.speak();
+      await client.feed(1300);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(framesOf(h, 'input_committed')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(reminders()).toHaveLength(3); // 她的输入已提交，仍在等语音归档后派给宿主
+      archive.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(core.inputs.filter((input) => !input.trigger).map((input) => input.text)).toEqual(['我说完了。']);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reminders()).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reminders()).toHaveLength(4);
+
+      h.session.handleMessage({ t: 'hangup' });
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(reminders()).toHaveLength(4);
+    } finally {
+      archive.resolve();
+      h.session.destroy('test-cleanup');
+      vi.useRealTimers();
+    }
+  });
+
+  it('静默提醒遇到取消、中断、重放或错误时保留当前间隔', async () => {
+    vi.useFakeTimers();
+    const script = [
+      { minutes: 1, result: { type: 'done' } },
+      { minutes: 5, result: { type: 'done', cancelled: true } },
+      { minutes: 5, result: { type: 'done', interrupted: true } },
+      { minutes: 5, result: { type: 'done', replayed: true } },
+      { minutes: 5, result: { type: 'error', message: 'test' } },
+      { minutes: 5, result: { type: 'done' } },
+      { minutes: 10, result: { type: 'done' } }
+    ];
+    let reminderCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init: RequestInit) => {
+      const { trigger } = JSON.parse(String(init.body));
+      const result = trigger.kind === 'proactive_opportunity' ? script[reminderCount++].result : { type: 'done' };
+      return new Response(JSON.stringify(result) + '\n');
+    }));
+    const { h } = setup({ core: new HttpCoreBridge({ baseUrl: 'https://never-called.invalid' }), withEvents: false });
+    try {
+      await connectV3(h);
+      for (const [i, step] of script.entries()) {
+        await vi.advanceTimersByTimeAsync(step.minutes * 60_000 - 1);
+        expect(reminderCount).toBe(i);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(reminderCount).toBe(i + 1);
+      }
+    } finally {
+      h.session.destroy('test-cleanup');
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it('机会排队时她先开口：取消尚未执行的机会，优先用户输入', async () => {

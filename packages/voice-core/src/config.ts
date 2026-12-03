@@ -152,8 +152,6 @@ export interface SirenConfig {
     playbackNoProgressMs: number;
     /** 环境观察：汇总窗口/最大窗口（秒）、观察有效期（秒） */
     environment: { enabled: boolean; windowS: number; maxWindowS: number; ttlS: number };
-    /** 通话内主动发言：合格空闲多久开放一次机会（ms） */
-    proactiveIdleMs: number;
   };
   /** oído 环境观察与本地声纹核验服务（可选） */
   oido: {
@@ -395,8 +393,7 @@ function resolveRealtimeTunables(env: EnvSource) {
         windowS: num(env, 'ENVIRONMENT_WINDOW_S', 20),
         maxWindowS: num(env, 'ENVIRONMENT_MAX_WINDOW_S', 40),
         ttlS: num(env, 'ENVIRONMENT_TTL_S', 60)
-      },
-      proactiveIdleMs: num(env, 'PROACTIVE_IDLE_MS', 60000)
+      }
     },
     oido: {
       baseUrl: (env.OIDO_BASE_URL ?? '').trim(),

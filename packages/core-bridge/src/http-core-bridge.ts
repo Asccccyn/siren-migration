@@ -27,7 +27,8 @@ export class HttpCoreBridge implements CoreBridge {
 
   async *streamReply(
     input: CoreTurnInput,
-    onAdmission?: (admission: CoreAdmission) => void
+    onAdmission?: (admission: CoreAdmission) => void,
+    onNoNewDecision?: () => void
   ): AsyncGenerator<CoreDelta> {
     const controller = new AbortController();
     this.controllers.set(input.turnId, controller);
@@ -120,6 +121,8 @@ export class HttpCoreBridge implements CoreBridge {
             message?: string;
             est_turn_id?: string;
             replayed?: boolean;
+            interrupted?: boolean;
+            cancelled?: boolean;
           };
           try {
             message = JSON.parse(line);
@@ -134,6 +137,7 @@ export class HttpCoreBridge implements CoreBridge {
             onAdmission?.({ estTurnId: message.est_turn_id, replayed: message.replayed === true });
           } else if (message.type === 'done') {
             completed = true;
+            if (message.cancelled === true || message.interrupted === true || message.replayed === true) onNoNewDecision?.();
             break outer;
           } else if (message.type === 'error') {
             throw new CoreBridgeError('core_stream_error', message.message ?? 'core stream error');

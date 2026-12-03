@@ -52,6 +52,10 @@ export class CallTurnLedger {
     this.committed.set(record.turnId, record);
   }
 
+  get hasPendingUserResponse(): boolean {
+    return this.committed.size > 0;
+  }
+
   /** 话轮终态落库（同一话轮只写一次） */
   write(record: TurnRecord, outcome: TurnOutcome): void {
     this.recorder.write(this.deps.callId, record, outcome);

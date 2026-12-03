@@ -70,9 +70,10 @@ export interface CoreAdmission {
 export interface CoreBridge {
   /**
    * onAdmission：宿主确认接纳后立即回调（含宿主话轮标识，供排队中的机会话轮按真实终态取消）。
+   * onNoNewDecision：宿主以取消、中断或幂等重放收口，本次没有新的完整模型决定。
    * 迭代结束 = 宿主已给出 done；宿主正常 EOF 而无 done 视为不完整。
    */
-  streamReply(input: CoreTurnInput, onAdmission?: (admission: CoreAdmission) => void): AsyncIterable<CoreDelta>;
+  streamReply(input: CoreTurnInput, onAdmission?: (admission: CoreAdmission) => void, onNoNewDecision?: () => void): AsyncIterable<CoreDelta>;
   /** 真取消（挂断 / 明确终结 / 不可恢复故障）：必须传到执行本身 */
   cancel(turnId: string): Promise<void>;
 }

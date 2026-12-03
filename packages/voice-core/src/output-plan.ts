@@ -61,6 +61,8 @@ export class ResponsePlan {
   state: 'open' | 'closed' | 'terminal' = 'open';
   termination: ResponseTermination | null = null;
   textClosed = false;
+  /** 宿主的 done 标记为取消、中断或重放，不能据空正文推断模型选择了安静。 */
+  coreDecisionUnavailable = false;
   /** 模型流非正常中断：已生成的部分仍是真实内容，但不是完整回复 */
   truncated = false;
   truncationReason: string | null = null;

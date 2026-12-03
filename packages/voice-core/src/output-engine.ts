@@ -282,7 +282,7 @@ export class OutputEngine {
     this.deps.port.onModelState('queued', turnId);
     let received = '';
     try {
-      await this.readWithRetry(input, turnId, async (deltaText) => {
+      await this.readWithRetry(input, plan, async (deltaText) => {
         if (cancelled()) return;
         params.metrics.mark('llm_first_token');
         received += deltaText;
@@ -326,7 +326,8 @@ export class OutputEngine {
   }
 
   /** 请求可能根本没到宿主（连接失败）时按同一幂等键（turn_id）重试，不换新话轮 */
-  private async readWithRetry(input: CoreTurnInput, turnId: string, onDelta: (text: string) => Promise<void>): Promise<void> {
+  private async readWithRetry(input: CoreTurnInput, plan: ResponsePlan, onDelta: (text: string) => Promise<void>): Promise<void> {
+    const { turnId } = input;
     const signal = this.readers.get(turnId)?.controller.signal;
     let receivedAny = false;
     for (let attempt = 1; this.active && !signal?.aborted; attempt++) {
@@ -334,6 +335,8 @@ export class OutputEngine {
         for await (const delta of this.deps.core.streamReply(input, (admission) => {
           this.deps.port.onModelState('running', turnId);
           this.deps.port.onAdmitted?.(turnId, admission.estTurnId, admission.replayed);
+        }, () => {
+          plan.coreDecisionUnavailable = true;
         })) {
           receivedAny = true;
           await onDelta(delta.text);

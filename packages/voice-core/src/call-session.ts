@@ -16,7 +16,6 @@
  * 本类只做：消息分发、维度间的协调、生命周期收口。
  */
 import type {
-  CallEvent,
   ClientWsCapabilities,
   ClientWsMessage,
   ModelExecState,
@@ -131,7 +130,6 @@ export class CallSession {
     this.output = this.buildOutputEngine();
     this.input = this.buildInputCoordinator();
     this.proactive = new ProactiveTurns({
-      idleMs: deps.config.realtime.proactiveIdleMs,
       log: this.log,
       ledger: this.ledger,
       canStart: () => !this.closed && !this.closing && !this.muted && this.media.isOutputReady && !this.input.isOpen,
@@ -482,8 +480,8 @@ export class CallSession {
   /** 主动发言门禁的六个条件全部来自各维度的当前状态；任何一维变化都在这里重算 */
   private updateProactive(): void {
     this.proactive.refresh({
-      callActive: this.stateMachine.is('active') && this.media.isOutputReady,
-      userInputOpen: this.input.isOpen,
+      callActive: Boolean(this.conversationId) && this.stateMachine.is('active') && this.media.isOutputReady,
+      userInputOpen: this.input.isOpen || this.ledger.hasPendingUserResponse,
       modelBusy: this.output.modelBusy,
       outputEmpty: this.output.hasUnsettledAudio === false,
       muted: this.muted,
