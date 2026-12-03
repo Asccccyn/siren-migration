@@ -396,7 +396,7 @@ function resolveRealtimeTunables(env: EnvSource) {
         maxWindowS: num(env, 'ENVIRONMENT_MAX_WINDOW_S', 40),
         ttlS: num(env, 'ENVIRONMENT_TTL_S', 60)
       },
-      proactiveIdleMs: num(env, 'PROACTIVE_IDLE_MS', 20000)
+      proactiveIdleMs: num(env, 'PROACTIVE_IDLE_MS', 60000)
     },
     oido: {
       baseUrl: (env.OIDO_BASE_URL ?? '').trim(),

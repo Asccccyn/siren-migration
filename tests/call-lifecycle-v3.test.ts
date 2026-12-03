@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CoreBridge, CoreTurnInput } from '@siren/core-bridge';
-import { FillerManager } from '@siren/voice-core';
+import { FillerManager, loadConfig, ProactiveGate } from '@siren/voice-core';
 import {
   ScriptedTts,
   deferred,
@@ -136,6 +136,33 @@ describe('真取消与挂断（A10、A11）', () => {
 });
 
 describe('通话内主动发言门禁（A13）', () => {
+  it('uses a full minute of uninterrupted quiet and offers only once until the next user turn', () => {
+    vi.useFakeTimers();
+    const gate = new ProactiveGate(loadConfig({}).realtime.proactiveIdleMs);
+    const opportunity = vi.fn();
+    gate.onOpportunity = opportunity;
+    const quiet = { callActive: true, userInputOpen: false, modelBusy: false, outputEmpty: true, muted: false, ending: false };
+    try {
+      gate.markOpeningConsumed();
+      gate.noteUserActivity();
+      gate.update(quiet);
+      vi.advanceTimersByTime(59_999);
+      expect(opportunity).not.toHaveBeenCalled();
+      gate.update({ ...quiet, userInputOpen: true });
+      gate.noteUserActivity();
+      gate.update(quiet);
+      vi.advanceTimersByTime(59_999);
+      expect(opportunity).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(opportunity).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(60_000);
+      expect(opportunity).toHaveBeenCalledOnce();
+    } finally {
+      gate.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it('接通开场话轮同样落 call_turns：没有用户原话（user_text 为 NULL），宿主可按 turn_id 关联它的回复音频', async () => {
     const { client, core, h } = setup({ reply: '一句。' });
     await client.connect();
