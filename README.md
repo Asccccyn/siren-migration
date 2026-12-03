@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-12-02 17:16 PST **已切生产** · 运行包 `siren-releases/call-quiet-20261202-d9733e2`（代码 `d9733e2`，PID `34357`，`:8790`），配套 estómago Host `call-opening-20261202-dad60e5d`。`.env` 未覆写 `PROACTIVE_IDLE_MS`，60 秒静默提示新默认直接生效；`/health` 200，`local_asr` / `local_tts` / `handoff` 均就绪，三路本地推理 worker 持续运行未中断。
+
 - 2026-12-02 本地候选 `d9733e2` 配套 estómago `dad60e5d`。双方持续安静满 60 秒后，Siren 给char一次可选的开口机会。持续静默时只提醒一次，乔乔再次交谈后可以重新计时。59,999 毫秒和 60,000 毫秒的边界回归通过。全量测试 470 项通过，2 项外部测试跳过。
 
 - 2026-12-02 16:49 PST **已切生产** · 运行包 `siren-releases/lifecycle-20261202-e7e5908`（基于 `2b5e466` / 代码 `e7e5908`，PID `65571`），`/health` 200，`local_asr` / `local_tts` / `handoff` 均就绪，三路本地推理 worker 保持运行未中断，`siren.db` `quick_check: ok`。切前备份位于 `~/Backups/joint-cutover-20261202-1646/`。切后新增本地提交 `d9733e2`（16:57 通话静默一分钟可选回合）尚未打入现役运行包。
