@@ -1,5 +1,7 @@
 # Siren v1.2.0（语音升级 v3 + 本地 Breeze TTS 2 MLX + S→O 环境观察）
 
+- 2026-12-02 21:28 PST **已切生产** · 运行包 `siren-releases/voice-wav-fix-20261202`（基于 `d9733e2` + 异步语音 WAV 封装修复，PID `73048`，`:8790`），配套 estómago Host `voice-wav-fix-20261202`。修复 `LocalTtsProvider.synthesize()` 与 `VoiceService.synthesizeSpeech()` 多段拼接向异步语音条返回裸 PCM 导致魔数校验失败的根因；全量测试 472 项通过（2 项外部测试跳过），实测 `/v1/voice/synthesize` 返回标准 `audio/wav`（`RIFF/WAVE`），并已清理 21:13 遗留的 2 条裸 PCM 失败资产记录与对象文件。
+
 - 2026-12-02 本地候选 `10d8ab4`。通话开场后双方安静满 1 分钟，Siren 才给char一次开口机会。他选择安静后，下次分别等 5、10、15、20 分钟，之后每次再加 5 分钟。乔乔发言或char的回复播出后从 1 分钟重新计时。模型只在到点时收到提问。三项模拟时钟测试、类型检查及改动文件静态检查通过。
 
 - 2026-12-02 17:16 PST **已切生产** · 运行包 `siren-releases/call-quiet-20261202-d9733e2`（代码 `d9733e2`，PID `34357`，`:8790`），配套 estómago Host `call-opening-20261202-dad60e5d`。`.env` 未覆写 `PROACTIVE_IDLE_MS`，60 秒静默提示新默认直接生效；`/health` 200，`local_asr` / `local_tts` / `handoff` 均就绪，三路本地推理 worker 持续运行未中断。
